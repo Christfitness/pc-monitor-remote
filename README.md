@@ -104,6 +104,10 @@ Alert thresholds, the unlock time and the PIN attempt limit are constants at the
 
 Developed on an RTX 5090 and a Ryzen 7 9800X3D. GPU and CPU recognition and the AMD and Intel readings are tested against sample data, but haven't been checked on real AMD or Intel cards. If your banner or readings look wrong, please open an issue with your GPU name and a screenshot.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for what's planned for 1.1 and [CHANGELOG.md](CHANGELOG.md) for what has shipped.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
