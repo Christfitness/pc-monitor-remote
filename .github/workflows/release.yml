@@ -1,0 +1,41 @@
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build PCMonitor.exe
+        run: python -m PyInstaller --onefile --noconsole --name PCMonitor --hidden-import pystray._win32 pc_monitor.py
+
+      - name: Write checksum
+        run: (Get-FileHash dist\PCMonitor.exe -Algorithm SHA256).Hash.ToLower() + "  PCMonitor.exe" | Out-File -Encoding ascii dist\PCMonitor.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCMonitor
+          path: |
+            dist/PCMonitor.exe
+            dist/PCMonitor.exe.sha256
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" dist/PCMonitor.exe dist/PCMonitor.exe.sha256 --title "PC Monitor ${{ github.ref_name }}" --notes-file .github/release-notes.md --generate-notes

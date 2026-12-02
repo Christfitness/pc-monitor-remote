@@ -52,7 +52,9 @@ NVIDIA gets neon green, AMD gets red and orange, and Intel gets blue. Integrated
 
 ## Quick start
 
-You need Windows and [Python 3.10 or newer](https://www.python.org/downloads/) (tick "Add Python to PATH").
+**Easiest:** download `PCMonitor.exe` from the [latest release](https://github.com/Christfitness/pc-monitor-remote/releases/latest) and double-click it. No Python needed. Windows may show a SmartScreen warning because the exe isn't code-signed. Click **More info > Run anyway** if you trust it, or build it yourself below.
+
+**From source:** you need Windows and [Python 3.10 or newer](https://www.python.org/downloads/) (tick "Add Python to PATH").
 
 ```
 git clone https://github.com/Christfitness/pc-monitor-remote.git
