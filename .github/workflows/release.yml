@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to publish, like v1.0.0 (leave empty to only build)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -35,7 +40,8 @@ jobs:
             dist/PCMonitor.exe.sha256
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" dist/PCMonitor.exe dist/PCMonitor.exe.sha256 --title "PC Monitor ${{ github.ref_name }}" --notes-file .github/release-notes.md --generate-notes
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: gh release create "$env:VERSION" dist/PCMonitor.exe dist/PCMonitor.exe.sha256 --target "${{ github.sha }}" --title "PC Monitor $env:VERSION" --notes-file .github/release-notes.md --generate-notes
