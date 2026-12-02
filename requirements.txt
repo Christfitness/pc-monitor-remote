@@ -1,0 +1,5 @@
+psutil
+nvidia-ml-py
+pystray
+pillow
+qrcode[pil]
