@@ -1,5 +1,4 @@
 psutil
 nvidia-ml-py
-pystray
-pillow
-qrcode[pil]
+PySide6-Essentials
+qrcode
