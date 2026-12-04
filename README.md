@@ -111,6 +111,11 @@ Developed on an RTX 5090 and a Ryzen 7 9800X3D. GPU and CPU recognition and the 
 
 See [ROADMAP.md](ROADMAP.md) for what's planned next and [CHANGELOG.md](CHANGELOG.md) for what has shipped.
 
+## Author
+
+Made by **Daniel S Cahill** ([@Christfitness](https://github.com/Christfitness)).
+Questions or ideas: [Christ.fitness23@gmail.com](mailto:Christ.fitness23@gmail.com), or open an issue.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT, copyright (c) 2026 Daniel S Cahill. See [LICENSE](LICENSE).
