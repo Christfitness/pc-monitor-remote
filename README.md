@@ -1,7 +1,7 @@
 <h1 align="center">PC Monitor Remote</h1>
 
 <p align="center">
-  A Windows tray app that turns your PC into a live dashboard on your phone.<br>
+  A Windows desktop app that monitors your PC and turns it into a live dashboard on your phone.<br>
   Watch your CPU, GPU, memory and drives, then lock, sleep or restart the PC from anywhere.
 </p>
 
@@ -15,17 +15,18 @@
   <img src="docs/screenshots/dashboard-desktop.png" alt="Desktop dashboard with an RTX 5090 banner" width="760">
 </p>
 
-<p align="center"><sub>Screenshots use simulated data.</sub></p>
+<p align="center"><sub>Screenshots use simulated data and show the 1.0 dashboard. The 1.1 desktop app has the same banner in its own window.</sub></p>
 
 ## Highlights
 
+- **A real desktop app.** Its own window with a sidebar (Home, Graphics, Processor, Memory and drives, Apps, Local AI, Phone and PIN, Settings), history graphs and a power menu. No browser tab.
 - **A banner that knows your build.** It reads your graphics card and draws an 80s synthwave banner for it, with the model, architecture and video memory. NVIDIA GeForce and RTX PRO, AMD Radeon and Intel Arc are recognised. Chips under it show your CPU, RAM, motherboard and Windows version.
 - **Everything at a glance.** Four summary tiles with live graphs, plus plain-word status like Idle, Busy, Hot or Nearly full.
 - **Full detail when you want it.** GPU power against its limit (with peaks), clocks, temperatures, VRAM, fan, per-core CPU load, drives, network and the biggest memory users.
 - **Alerts.** Warnings when GPU power, GPU or CPU temperature, or RAM run high, with a phone vibration for critical ones.
 - **Remote control behind a PIN.** Lock, sleep, restart, shut down, cancel a shutdown, or end an app.
 - **Local AI panel.** Load and unload [Ollama](https://ollama.com) models, run a tokens-per-second test, and start or stop Ollama.
-- **Runs quietly.** A tray icon, optional start with Windows, and nothing to install on the phone.
+- **Runs quietly.** Close the window and it keeps running in the tray. Optional start with Windows, and nothing to install on the phone.
 
 <p align="center">
   <img src="docs/screenshots/dashboard-phone.png" alt="Phone view" width="320">
@@ -52,7 +53,7 @@ NVIDIA gets neon green, AMD gets red and orange, and Intel gets blue. Integrated
 
 ## Quick start
 
-**Easiest:** download `PCMonitor.exe` from the [latest release](https://github.com/Christfitness/pc-monitor-remote/releases/latest) and double-click it. No Python needed. Windows may show a SmartScreen warning because the exe isn't code-signed. Click **More info > Run anyway** if you trust it, or build it yourself below.
+**Easiest:** download `PCMonitor.exe` from the [latest release](https://github.com/Christfitness/pc-monitor-remote/releases/latest) and double-click it. The PC Monitor window opens. No Python needed. Windows may show a SmartScreen warning because the exe isn't code-signed. Click **More info > Run anyway** if you trust it, or build it yourself below.
 
 **From source:** you need Windows and [Python 3.10 or newer](https://www.python.org/downloads/) (tick "Add Python to PATH").
 
@@ -68,19 +69,21 @@ pip install -r requirements.txt
 python pc_monitor.py
 ```
 
-**Or build a background .exe**
+**Or build the .exe**
 
-Double-click `build_exe.bat`. The program ends up at `dist\PCMonitor.exe`. It has no window: look for the green icon in the system tray (click the ^ arrow by the clock if it's hidden).
+Double-click `build_exe.bat`. The app ends up at `dist\PCMonitor.exe`. The first build downloads Qt and takes a few minutes.
+
+Optional: put `Orbitron-Black.ttf` (free from Google Fonts) in a `fonts` folder next to `pc_monitor.py` before building, and the GPU banner uses it.
 
 ## Connect your phone
 
-1. Right-click the tray icon and choose **Connect phone / PIN**.
+1. In PC Monitor, open the **Phone and PIN** page.
 2. Scan the QR code with your phone camera. The phone must be on the same Wi-Fi. You only do this once per phone.
 3. In Chrome, open the menu and choose **Add to Home screen**.
 
-Choose **Start with Windows** in the tray menu to run it at every boot.
+Turn on **Start with Windows** on the Settings page to run it at every boot. It starts in the tray.
 
-**Away from home:** install [Tailscale](https://tailscale.com) on the PC and the phone and sign in to the same account. Reopen the connect page and a second QR code appears for the Tailscale address. Nothing is opened on your router.
+**Away from home:** install [Tailscale](https://tailscale.com) on the PC and the phone and sign in to the same account. Reopen the Phone and PIN page and a second QR code appears for the Tailscale address. Nothing is opened on your router.
 
 ## CPU temperature and AMD / Intel graphics
 
@@ -92,13 +95,13 @@ NVIDIA cards are read directly through NVML. AMD and Intel cards get their live 
 
 - The dashboard is served over plain HTTP on your local network. Only use it on networks you trust, and don't forward the port on your router.
 - Pairing needs a secret key (the QR code). Other devices on your Wi-Fi see a "Not paired" page.
-- Control actions need a separate PIN, which unlocks for 10 minutes on that phone. Five wrong PINs trigger a one-minute lockout. Change the PIN from the PC on the connect page.
+- Control actions need a separate PIN, which unlocks for 10 minutes on that phone. Five wrong PINs trigger a one-minute lockout. Change the PIN from the PC on the Phone and PIN page. **Unpair all phones** there makes every phone scan a new QR code.
 - Protected Windows processes can't be ended from the dashboard.
 - Your key and PIN are stored in `%APPDATA%\PCMonitor\config.json`. Never commit that file.
 
 ## Configuration
 
-Alert thresholds, the unlock time and the PIN attempt limit are constants at the top of `pc_monitor.py`. The port is `port` in the config file (default 8000).
+Alert thresholds, the unlock time and the PIN attempt limit are constants at the top of `pcm_core.py`. The port is `port` in the config file (default 8000).
 
 ## Status
 
@@ -106,7 +109,7 @@ Developed on an RTX 5090 and a Ryzen 7 9800X3D. GPU and CPU recognition and the 
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for what's planned for 1.1 and [CHANGELOG.md](CHANGELOG.md) for what has shipped.
+See [ROADMAP.md](ROADMAP.md) for what's planned next and [CHANGELOG.md](CHANGELOG.md) for what has shipped.
 
 ## License
 

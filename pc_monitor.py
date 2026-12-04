@@ -1,1350 +1,1598 @@
 """
-PC Monitor v5 - retro dashboard that recognises your GPU, plus remote control.
+PC Monitor 1.1 - native desktop app with the retro synthwave look, plus phone pairing.
 
-Run from source:  pip install psutil nvidia-ml-py pystray pillow "qrcode[pil]"
+Run from source:  pip install psutil nvidia-ml-py PySide6 qrcode
                   python pc_monitor.py
-Build an .exe:    double-click build_exe.bat
+Build the .exe:   double-click build_exe.bat
 
-Phone pairing + control PIN: tray icon > "Connect phone / PIN".
-CPU temp/power: run LibreHardwareMonitor (admin) with
-Options > Remote Web Server > Run.
-Local AI panel: works with Ollama (http://localhost:11434).
+The phone still uses the web page served by pcm_core.py (port 8000).
+CPU temp/power: run LibreHardwareMonitor (admin) with Options > Remote Web Server > Run.
+Local AI page: works with Ollama (http://localhost:11434).
+Optional: put Orbitron-Black.ttf (free from Google Fonts) in a "fonts" folder next to the
+.exe or this script and the GPU banner will use it.
 """
-import io
-import ipaddress
-import math
-import json
+import glob
 import os
-import platform
+import random
 import re
-import secrets
-import socket
-import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
-import webbrowser
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import psutil
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QLinearGradient,
+                           QPainter, QPainterPath, QPen, QPixmap, QRadialGradient, QTransform)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+                               QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-try:
-    import pynvml
-    pynvml.nvmlInit()
-    GPU = pynvml.nvmlDeviceGetHandleByIndex(0)
-except Exception:
-    GPU = None
+import pcm_core as core
 
-APP = "PCMonitor"
-LHM_URL = "http://localhost:8085/data.json"
-OLLAMA = "http://localhost:11434"
-NOWIN = 0x08000000 if os.name == "nt" else 0  # hide console windows for helper commands
-
-# ---- Alert thresholds (edit to taste) ----
-GPU_POWER_WARN, GPU_POWER_CRIT = 0.90, 0.98   # fraction of the card's power limit
-GPU_TEMP_WARN, GPU_TEMP_CRIT = 80, 88
-CPU_TEMP_WARN, CPU_TEMP_CRIT = 85, 92
-RAM_WARN, RAM_CRIT = 90, 97
-
-UNLOCK_SECONDS = 600       # how long the control PIN stays unlocked on a phone
-MAX_PIN_FAILS = 5          # wrong PINs allowed per minute before lockout
-CRITICAL = {"system", "system idle process", "registry", "smss.exe", "csrss.exe",
-            "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe",
-            "dwm.exe", "explorer.exe", "pcmonitor.exe", "memcompression", "fontdrvhost.exe"}
+# ---------------- look ----------------
+BASE = {"bg": "#0a0914", "tx": "#ece9f7", "mut": "#9b97b3", "ok": "#3ee6a0", "warn": "#ffc24b", "crit": "#ff5a6e"}
+BRANDS = {
+    "generic": {"acc": "#b388ff", "acc2": "#ff3ea5", "sun1": "#ffd23f", "sun2": "#ff3ea5", "sky1": "#150a3b", "sky2": "#5b1d7e"},
+    "nvidia": {"acc": "#8bff5a", "acc2": "#1ee6d0", "sun1": "#ffe45e", "sun2": "#ff3ea5", "sky1": "#12073a", "sky2": "#6a1b8f"},
+    "amd": {"acc": "#ff5a4d", "acc2": "#ff9d2e", "sun1": "#fff07a", "sun2": "#ff3b3b", "sky1": "#260612", "sky2": "#86173a"},
+    "intel": {"acc": "#4db8ff", "acc2": "#8a7bff", "sun1": "#a6f5ff", "sun2": "#4d6bff", "sky1": "#06123a", "sky2": "#1d3f9a"},
+}
+P = dict(BASE, brand="generic", **BRANDS["generic"])   # current palette, follows the GPU brand
+DASH = "—"
+DOT = "  ·  "
+TITLE_FONT = "Arial Black"
+UI_FONT = "Segoe UI"
+ICON_FONT = None
+GLYPH = {"min": "—", "max": "□", "restore": "❐", "close": "✕", "power": "⏻"}
+APP_ICON = None
 
 
-def log(msg):
-    if sys.stdout:
-        print(msg)
+def rgba(hexcol, a):
+    c = QColor(hexcol)
+    return "rgba({},{},{},{})".format(c.red(), c.green(), c.blue(), a)
 
 
-# ---------------- config (pairing key, control PIN, port) ----------------
-def cfg_file():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    folder = os.path.join(base, APP)
-    os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, "config.json")
+def qc(hexcol, a=255):
+    c = QColor(hexcol)
+    c.setAlpha(a)
+    return c
 
 
-def save_cfg():
-    with open(cfg_file(), "w") as f:
-        json.dump({k: CFG[k] for k in ("key", "port", "pin")}, f)
+def level(v, warn, crit):
+    v = v or 0
+    return "crit" if v >= crit else "warn" if v >= warn else "ok"
 
 
-def load_cfg():
-    first = False
-    try:
-        with open(cfg_file()) as f:
-            cfg = json.load(f)
-    except Exception:
-        cfg, first = {}, True
-    cfg.setdefault("key", secrets.token_urlsafe(9))
-    cfg.setdefault("port", 8000)
-    cfg.setdefault("pin", f"{secrets.randbelow(10**6):06d}")
-    cfg["first_run"] = first
-    return cfg
+def load_word(v):
+    return DASH if v is None else "Idle" if v < 8 else "Light" if v < 35 else "Busy" if v < 70 else "Heavy"
 
 
-CFG = load_cfg()
-save_cfg()
-PORT = CFG["port"]
-
-# ---------------- CPU sampler (background, steady) ----------------
-_cpu = {"total": 0.0, "cores": []}
+def mem_word(v):
+    return DASH if v is None else "Plenty free" if v < 60 else "Filling up" if v < 85 else "Nearly full"
 
 
-def _cpu_sampler():
-    while True:
-        cores = psutil.cpu_percent(interval=1, percpu=True)
-        if cores:
-            _cpu["cores"] = cores
-            _cpu["total"] = sum(cores) / len(cores)
+def temp_word(t, warn, crit):
+    return "Too hot" if t >= crit else "Hot" if t >= warn else "Warm" if t >= 60 else "Cool"
 
 
-# ---------------- Recognising the build (for the banner) ----------------
-def identify_gpu(raw):
-    """Turn a driver name like 'NVIDIA GeForce RTX 4080 SUPER' into banner pieces."""
-    n = re.sub(r"\((?:R|TM)\)", "", raw or "", flags=re.I)
-    n = re.sub(r"\s+", " ", n).strip()
-    low = n.lower()
-    info = {"raw": n, "brand": "generic", "vendor": "", "family": "", "model": n or "No GPU found",
-            "arch": "", "tag": ""}
-    if not n:
-        return info
-    if any(k in low for k in ("laptop", "max-q", "mobile")):
-        info["tag"] = "Laptop"
+def fmt_up(s):
+    d, h, m = int(s // 86400), int(s % 86400 // 3600), int(s % 3600 // 60)
+    return "On for " + (str(d) + "d " if d else "") + "{}h {}m".format(h, m)
 
-    if re.search(r"nvidia|geforce|quadro|\brtx\b|\bgtx\b", low):
-        info.update(brand="nvidia", vendor="NVIDIA", family="GeForce")
-        m = re.search(r"\b(RTX|GTX|GT|MX|TITAN)\s+(PRO\s+)?([A-Z]?\d{3,5})\b", n, re.I)
-        if m:
-            kind, pro, num = m.group(1).upper(), bool(m.group(2)), m.group(3).upper()
-            suf = []
-            for tok in n[m.end():].split():
-                t = tok.lower()
-                if t == "ti":
-                    suf.append("Ti")
-                elif t == "super":
-                    suf.append("SUPER")
-                elif t == "d":
-                    suf.append("D")
-                else:
-                    break
-            info["model"] = " ".join([kind] + (["PRO"] if pro else []) + [num] + suf)
-            if pro or num[0].isalpha() or re.search(r"quadro|workstation|generation", low):
-                info["family"] = "RTX PRO" if kind == "RTX" else "Quadro"
-            digits = int(re.sub(r"\D", "", num) or 0)
-            arch = ""
-            if pro:
-                arch = "Blackwell"
-            elif num[0].isalpha():
-                arch = "Ampere"
-            elif kind == "RTX":
-                arch = {50: "Blackwell", 40: "Ada Lovelace", 30: "Ampere", 20: "Turing"}.get(digits // 100, "")
-            elif kind == "GTX":
-                arch = {16: "Turing", 10: "Pascal", 9: "Maxwell"}.get(digits // 100, "")
-            for word, label in (("blackwell", "Blackwell"), ("ada", "Ada Lovelace"), ("ampere", "Ampere")):
-                if re.search(r"\b" + word + r"\b", low):
-                    arch = label
-            info["arch"] = arch
+
+def ago(t):
+    s = time.time() - t
+    if s < 10:
+        return "just now"
+    if s < 60:
+        return "{}s ago".format(int(s))
+    if s < 3600:
+        return "{} min ago".format(int(s // 60))
+    return "{} h ago".format(int(s // 3600))
+
+
+def num(v, unit="", d=0):
+    return DASH if v is None else "{:.{}f}{}".format(v, d, unit)
+
+
+def qss():
+    acc, mut, tx = P["acc"], P["mut"], P["tx"]
+    icon = 'font-family: "{}"; font-size: 10pt;'.format(ICON_FONT) if ICON_FONT else "font-size: 12pt;"
+    return """
+* { color: %(tx)s; font-family: "%(ui)s"; font-size: 10pt; }
+QWidget#frame { background: #05040b; }
+QFrame#root { background: %(bg)s; border: 1px solid %(acc_line)s; }
+QFrame#titlebar { background: #07060f; border-bottom: 1px solid rgba(255,255,255,18); }
+QLabel[role="appname"] { font-family: "%(title)s"; font-weight: 900; font-style: italic; font-size: 10.5pt; color: %(acc)s; }
+QPushButton#tb, QPushButton#tbclose { %(icon)s background: transparent; border: none; border-radius: 0;
+    min-width: 46px; max-width: 46px; min-height: 38px; max-height: 38px; padding: 0; color: %(tx)s; }
+QPushButton#tb:hover { background: rgba(255,255,255,22); }
+QPushButton#tbclose:hover { background: #e81123; color: white; }
+QPushButton#tb::menu-indicator { image: none; width: 0; }
+QFrame#sidebar { background: #0d0b1a; border-right: 1px solid rgba(255,255,255,18); }
+QPushButton#nav { text-align: left; padding: 11px 18px; border: none; border-left: 3px solid transparent;
+    border-radius: 0; background: transparent; color: %(mut)s; font-size: 10.5pt; }
+QPushButton#nav:hover { color: %(tx)s; background: rgba(255,255,255,10); }
+QPushButton#nav:checked { color: %(acc)s; border-left: 3px solid %(acc)s; background: %(acc_bg)s; font-weight: 600; }
+QFrame#card { background: rgba(255,255,255,11); border: 1px solid rgba(255,255,255,23); border-radius: 14px; }
+QFrame#stat { background: rgba(0,0,0,60); border: 1px solid rgba(255,255,255,23); border-radius: 10px; }
+QFrame#chip { background: rgba(255,255,255,11); border: 1px solid rgba(255,255,255,23); border-radius: 10px; }
+QWidget#page, QWidget#vp { background: transparent; }
+QScrollArea { background: transparent; border: none; }
+QLabel { background: transparent; border: none; }
+QLabel[role="mut"] { color: %(mut)s; }
+QLabel[role="small"] { color: %(mut)s; font-size: 8.5pt; }
+QLabel[role="note"] { color: %(mut)s; font-size: 9pt; }
+QLabel[role="b"] { font-weight: 600; }
+QLabel[role="h"] { font-size: 11pt; font-weight: 600; }
+QLabel[role="big"] { font-size: 27pt; font-weight: 700; }
+QLabel[role="unit"] { font-size: 13pt; color: %(mut)s; }
+QLabel[role="mid"] { font-size: 16pt; font-weight: 600; }
+QLabel[role="page"] { font-family: "%(title)s"; font-size: 19pt; font-weight: 900; font-style: italic; color: %(acc)s; }
+QLabel[role="pin"] { font-size: 30pt; font-weight: 700; color: %(acc)s; }
+QLabel[role="url"] { color: %(mut)s; font-size: 9pt; }
+QLabel#alert_warn { background: rgba(255,194,75,30); border: 1px solid rgba(255,194,75,128); color: #ffe2a0;
+    border-radius: 10px; padding: 10px 14px; font-weight: 600; }
+QLabel#alert_crit { background: rgba(255,90,110,45); border: 1px solid rgba(255,90,110,160); color: #ffd0d6;
+    border-radius: 10px; padding: 10px 14px; font-weight: 600; }
+QLabel#toast { background: #1d1b2e; border: 1px solid %(acc)s; border-radius: 10px; padding: 10px 18px; }
+QPushButton { background: rgba(255,255,255,20); border: 1px solid rgba(255,255,255,26); border-radius: 8px;
+    padding: 7px 16px; min-height: 20px; }
+QPushButton:hover { background: rgba(255,255,255,34); }
+QPushButton:pressed { background: rgba(255,255,255,14); }
+QPushButton:disabled { color: %(mut)s; background: rgba(255,255,255,8); }
+QPushButton[kind="primary"] { background: %(acc)s; color: #0a0914; font-weight: 600; border: 1px solid %(acc)s; }
+QPushButton[kind="primary"]:disabled { background: rgba(255,255,255,20); color: %(mut)s; border-color: transparent; }
+QPushButton[kind="danger"] { border-color: rgba(255,90,110,120); color: #ffc2ca; }
+QPushButton[kind="danger"]:hover { background: rgba(255,90,110,40); }
+QPushButton[kind="x"] { background: transparent; border: none; color: %(crit)s; padding: 2px 10px; font-weight: 700; }
+QPushButton[kind="x"]:hover { background: rgba(255,90,110,40); }
+QLineEdit { background: rgba(255,255,255,20); border: 1px solid rgba(255,255,255,26); border-radius: 8px; padding: 7px 10px; }
+QLineEdit:focus { border-color: %(acc)s; }
+QCheckBox { spacing: 10px; padding: 4px 0; }
+QCheckBox::indicator { width: 18px; height: 18px; border-radius: 4px; border: 1px solid rgba(255,255,255,70);
+    background: rgba(255,255,255,15); }
+QCheckBox::indicator:checked { background: %(acc)s; border-color: %(acc)s; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,45); border-radius: 4px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QMenu { background: #171528; border: 1px solid rgba(255,255,255,30); padding: 4px; }
+QMenu::item { padding: 7px 26px; border-radius: 4px; }
+QMenu::item:selected { background: %(acc_bg2)s; }
+QMenu::separator { height: 1px; background: rgba(255,255,255,30); margin: 4px 8px; }
+QMessageBox { background: #171528; }
+QToolTip { background: #171528; color: %(tx)s; border: 1px solid rgba(255,255,255,40); padding: 4px; }
+""" % {"tx": tx, "mut": mut, "acc": acc, "bg": P["bg"], "crit": P["crit"], "ui": UI_FONT, "title": TITLE_FONT,
+       "icon": icon, "acc_line": rgba(acc, 90), "acc_bg": rgba(acc, 30), "acc_bg2": rgba(acc, 60)}
+
+
+# ---------------- small building blocks ----------------
+def lab(text="", role=None, wrap=False, select=False):
+    w = QLabel(text)
+    if role:
+        w.setProperty("role", role)
+    if wrap:
+        w.setWordWrap(True)
+    if select:
+        w.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    return w
+
+
+def btn(text, kind=None, cb=None):
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    if kind:
+        b.setProperty("kind", kind)
+    if cb:
+        b.clicked.connect(cb)
+    return b
+
+
+def clear(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().deleteLater()
+        elif item.layout():
+            clear(item.layout())
+
+
+class Bar(QWidget):
+    def __init__(self, height=8):
+        super().__init__()
+        self.v, self.c = 0.0, QColor(BASE["ok"])
+        self.setFixedHeight(height)
+
+    def set(self, v, lv="ok"):
+        v = 0.0 if v is None else max(0.0, min(100.0, float(v)))
+        c = QColor(BASE[lv])
+        if v != self.v or c != self.c:
+            self.v, self.c = v, c
+            self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.NoPen)
+        r = QRectF(self.rect())
+        rad = r.height() / 2
+        p.setBrush(QColor(255, 255, 255, 22))
+        p.drawRoundedRect(r, rad, rad)
+        if self.v > 0:
+            p.setBrush(self.c)
+            p.drawRoundedRect(QRectF(0, 0, max(r.height(), r.width() * self.v / 100), r.height()), rad, rad)
+        p.end()
+
+
+class Spark(QWidget):
+    """Line + area history graph, 0-100 scale, last 60 samples (2 minutes)."""
+
+    def __init__(self, height=36):
+        super().__init__()
+        self.h, self.c = [], QColor(BASE["ok"])
+        self.setFixedHeight(height)
+
+    def push(self, v, lv="ok"):
+        if v is not None:
+            self.h.append(max(0.0, min(100.0, float(v))))
+            self.h = self.h[-60:]
+        self.c = QColor(BASE[lv])
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        if h > 60:
+            p.setPen(QPen(QColor(255, 255, 255, 18), 1, Qt.DashLine))
+            for k in (0.25, 0.5, 0.75):
+                p.drawLine(QPointF(0, h * k), QPointF(w, h * k))
+        n = len(self.h)
+        if n >= 2:
+            pts = [QPointF(w - (n - 1 - i) * w / 59.0, h - 2 - v / 100.0 * (h - 4)) for i, v in enumerate(self.h)]
+            line = QPainterPath(pts[0])
+            for pt in pts[1:]:
+                line.lineTo(pt)
+            area = QPainterPath(line)
+            area.lineTo(pts[-1].x(), h)
+            area.lineTo(pts[0].x(), h)
+            area.closeSubpath()
+            fill = QColor(self.c)
+            fill.setAlpha(38)
+            p.fillPath(area, fill)
+            p.setPen(QPen(self.c, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(line)
+        p.end()
+
+
+class Card(QFrame):
+    def __init__(self, title=None, sub=""):
+        super().__init__()
+        self.setObjectName("card")
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(18, 14, 18, 16)
+        self.lay.setSpacing(6)
+        if title is not None:
+            h = QHBoxLayout()
+            self.title, self.sub = lab(title, "h"), lab(sub, "mut")
+            h.addWidget(self.title)
+            h.addStretch(1)
+            h.addWidget(self.sub)
+            self.lay.addLayout(h)
+            self.lay.addSpacing(4)
+
+    def add(self, w):
+        self.lay.addWidget(w)
+        return w
+
+    def kv(self, name, bar=False):
+        row = QHBoxLayout()
+        row.addWidget(lab(name, "mut"))
+        row.addStretch(1)
+        v = lab(DASH, "b")
+        row.addWidget(v)
+        self.lay.addLayout(row)
+        if not bar:
+            return v
+        b = Bar()
+        self.lay.addWidget(b)
+        self.lay.addSpacing(4)
+        return v, b
+
+
+class Stat(QFrame):
+    def __init__(self, name):
+        super().__init__()
+        self.setObjectName("stat")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 10, 14, 10)
+        v.setSpacing(2)
+        v.addWidget(lab(name, "mut"))
+        self.val, self.sub = lab(DASH, "mid"), lab(" ", "small")
+        v.addWidget(self.val)
+        v.addWidget(self.sub)
+
+
+class Tile(QFrame):
+    def __init__(self, name, unit="%"):
+        super().__init__()
+        self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 12, 16, 10)
+        v.setSpacing(2)
+        h = QHBoxLayout()
+        h.addWidget(lab(name, "mut"))
+        h.addStretch(1)
+        self.pill = QLabel(DASH)
+        h.addWidget(self.pill)
+        v.addLayout(h)
+        n = QHBoxLayout()
+        n.setSpacing(4)
+        self.num = lab(DASH, "big")
+        n.addWidget(self.num, 0, Qt.AlignBottom)
+        n.addWidget(lab(unit, "unit"), 0, Qt.AlignBottom)
+        n.addStretch(1)
+        v.addLayout(n)
+        self.sub = lab(" ", "small")
+        v.addWidget(self.sub)
+        self.spark = Spark(36)
+        v.addWidget(self.spark)
+        self._lv = None
+
+    def set(self, val, word, lv, sub):
+        self.num.setText(num(val))
+        self.pill.setText(word)
+        self.sub.setText(sub or " ")
+        if lv != self._lv:
+            self._lv = lv
+            c = BASE[lv]
+            self.pill.setStyleSheet("color:{};background:{};border-radius:9px;padding:2px 10px;font-size:8.5pt;"
+                                    .format(c, rgba(c, 46)))
+        self.spark.push(val, lv)
+
+
+class Chip(QFrame):
+    def __init__(self, name):
+        super().__init__()
+        self.setObjectName("chip")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(12, 7, 12, 8)
+        v.setSpacing(0)
+        v.addWidget(lab(name, "small"))
+        self.val = lab("", "b", wrap=True)
+        v.addWidget(self.val)
+
+
+class QR(QWidget):
+    def __init__(self, size=196):
+        super().__init__()
+        self.m, self.qs = None, size
+        self.setFixedSize(size + 28, size + 28)
+
+    def set(self, text):
+        try:
+            import qrcode
+            q = qrcode.QRCode(border=0, error_correction=qrcode.constants.ERROR_CORRECT_M)
+            q.add_data(text)
+            q.make(fit=True)
+            self.m = q.get_matrix()
+        except Exception:
+            self.m = None
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawRoundedRect(QRectF(self.rect()), 12, 12)
+        if not self.m:
+            p.setPen(QColor("#333"))
+            p.drawText(self.rect(), Qt.AlignCenter, "QR library missing.\nUse the link below.")
+            p.end()
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        n = len(self.m)
+        cell = self.qs / n
+        p.setBrush(QColor("#0a0914"))
+        for y, row in enumerate(self.m):
+            for x, on in enumerate(row):
+                if on:
+                    p.drawRect(QRectF(14 + x * cell, 14 + y * cell, cell + 0.6, cell + 0.6))
+        p.end()
+
+
+# ---------------- synthwave banner ----------------
+class Banner(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(210)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.kick, self.arch, self.tag, self.title, self.sub = "Graphics", "", "", "Detecting GPU", ""
+        self.load, self.phase, self.spd, self.last = 0.0, 0.0, 12.0, time.monotonic()
+        rnd = random.Random(7)
+        self.stars = [(rnd.random(), rnd.random(), rnd.choice((0.7, 0.9, 1.2)), rnd.randint(110, 255)) for _ in range(46)]
+        t = QTimer(self)
+        t.timeout.connect(self._tick)
+        t.start(33)
+
+    def set_build(self, b):
+        g = b.get("gpu") or {}
+        self.kick = " ".join(x for x in (g.get("vendor"), g.get("family")) if x) or "Graphics"
+        self.arch, self.tag = g.get("arch") or "", g.get("tag") or ""
+        self.title = g.get("model") or "Unknown GPU"
+        vram = "{} GB video memory".format(b["vram_gb"]) if b.get("vram_gb") else ""
+        self.sub = "   ·   ".join(x for x in (vram, b.get("host") or "") if x)
+        self.update()
+
+    def _tick(self):
+        now = time.monotonic()
+        dt, self.last = min(0.1, now - self.last), now
+        if not self.isVisible():
+            return
+        self.spd += (10 + self.load * 0.9 - self.spd) * min(1.0, dt * 2)   # grid speed follows GPU load
+        self.phase = (self.phase + self.spd * dt / 54.0) % 1.0
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        outline = QRectF(0.5, 0.5, w - 1, h - 1)
+        clip = QPainterPath()
+        clip.addRoundedRect(outline, 18, 18)
+        p.setClipPath(clip)
+        hz = h * 0.60
+        fh = h - hz
+
+        sky = QLinearGradient(0, 0, 0, hz)
+        sky.setColorAt(0, QColor(P["sky1"]))
+        sky.setColorAt(1, QColor(P["sky2"]))
+        p.fillRect(QRectF(0, 0, w, hz + 1), sky)
+
+        p.setPen(Qt.NoPen)
+        for x, y, r, a in self.stars:
+            p.setBrush(QColor(255, 255, 255, a))
+            p.drawEllipse(QPointF(x * w, y * hz * 0.85), r, r)
+
+        # striped sun, half sunk behind the floor
+        d = min(150.0, w * 0.4)
+        sx, sy = w - w * 0.06 - d, hz + 30 - d
+        c = QPointF(sx + d / 2, sy + d / 2)
+        glow = QRadialGradient(c, d * 0.85)
+        glow.setColorAt(0, qc(P["acc"], 95))
+        glow.setColorAt(1, qc(P["acc"], 0))
+        p.setBrush(glow)
+        p.drawEllipse(c, d * 0.85, d * 0.85)
+        sun = QPainterPath()
+        sun.addEllipse(QRectF(sx + d * 0.02, sy + d * 0.02, d * 0.96, d * 0.96))
+        for top, hh in ((112, 4), (130, 6), (149, 8), (168, 11), (188, 14)):
+            cut = QPainterPath()
+            cut.addRect(QRectF(sx - 2, sy + d * top / 200, d + 4, d * hh / 200))
+            sun = sun.subtracted(cut)
+        sg = QLinearGradient(0, sy, 0, sy + d)
+        sg.setColorAt(0, QColor(P["sun1"]))
+        sg.setColorAt(1, QColor(P["sun2"]))
+        p.fillPath(sun, sg)
+
+        # floor with a moving perspective grid
+        fl = QLinearGradient(0, hz, 0, h)
+        fl.setColorAt(0, QColor(P["sky1"]).darker(170))
+        fl.setColorAt(1, QColor("#07060f"))
+        p.fillRect(QRectF(0, hz, w, fh), fl)
+        p.save()
+        p.setClipRect(QRectF(0, hz, w, fh), Qt.IntersectClip)
+        cx = w / 2
+        vg = QLinearGradient(0, hz, 0, h)
+        vg.setColorAt(0, qc(P["acc"], 0))
+        vg.setColorAt(0.4, qc(P["acc"], 140))
+        vg.setColorAt(1, qc(P["acc"], 180))
+        p.setPen(QPen(QBrush(vg), 1.5))
+        for j in range(-18, 19):
+            p.drawLine(QPointF(cx + j * 9, hz), QPointF(cx + j * 80, h + 10))
+        for i in range(20):
+            z = i + 1 - self.phase
+            if z <= 0.05:
+                continue
+            y = hz + fh * 1.6 / z
+            if y > h + 2:
+                continue
+            k = min(1.0, (y - hz) / fh)
+            p.setPen(QPen(qc(P["acc"], int(30 + 170 * k)), 1.0 + 1.2 * k))
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+        p.restore()
+        for wd, a in ((9, 35), (4, 80), (2, 255)):
+            p.setPen(QPen(qc(P["acc"], a), wd))
+            p.drawLine(QPointF(0, hz), QPointF(w, hz))
+
+        # scanlines
+        scan = QColor(0, 0, 0, 50)
+        for y in range(0, int(h), 3):
+            p.fillRect(QRectF(0, y, w, 1), scan)
+
+        # chips (vendor / architecture / laptop)
+        f = QFont(UI_FONT)
+        f.setPointSizeF(8.5)
+        f.setBold(True)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.6)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        x = 20.0
+        for text, col in ((self.kick, P["acc"]), (self.arch, P["acc2"]), (self.tag, P["acc2"])):
+            if not text:
+                continue
+            text = text.upper()
+            box = QRectF(x, 16, fm.horizontalAdvance(text) + 22, 24)
+            p.setBrush(QColor(0, 0, 0, 70))
+            p.setPen(QPen(QColor(col), 1))
+            p.drawRoundedRect(box, 4, 4)
+            p.drawText(box, Qt.AlignCenter, text)
+            x += box.width() + 8
+
+        # big chrome GPU name
+        text = self.title.upper()
+        tf = QFont(TITLE_FONT)
+        tf.setWeight(QFont.Weight.Black)
+        tf.setItalic(True)
+        px = 58 if len(text) <= 12 else 44 if len(text) <= 19 else 32
+        tf.setPixelSize(px)
+        while px > 18 and QFontMetricsF(tf).horizontalAdvance(text) > w - 70:
+            px -= 2
+            tf.setPixelSize(px)
+        base = hz - 14
+        path = QPainterPath()
+        path.addText(22, base, tf, text)
+        path = QTransform(1, 0, -0.1, 1, 0.1 * base, 0).map(path)   # forward lean
+        p.setBrush(Qt.NoBrush)
+        for wd, a in ((16, 24), (9, 42)):
+            p.strokePath(path, QPen(qc(P["acc"], a), wd, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.fillPath(path.translated(0, 3), QColor(0, 0, 0, 150))
+        br = path.boundingRect()
+        tg = QLinearGradient(0, br.top(), 0, br.bottom())
+        tg.setColorAt(0, QColor("white"))
+        tg.setColorAt(0.44, QColor("white"))
+        tg.setColorAt(0.5, QColor(P["acc"]))
+        tg.setColorAt(1, QColor(P["acc2"]))
+        p.fillPath(path, tg)
+
+        # caption under the horizon
+        if self.sub:
+            f2 = QFont(UI_FONT)
+            f2.setPointSizeF(8.5)
+            f2.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.8)
+            sub = self.sub.upper()
+            box = QRectF(20, h - 36, min(QFontMetricsF(f2).horizontalAdvance(sub) + 22, w - 40), 24)
+            p.setFont(f2)
+            p.setBrush(QColor(7, 6, 15, 190))
+            p.setPen(QPen(qc(P["acc"], 110), 1))
+            p.drawRoundedRect(box, 4, 4)
+            p.setPen(QColor("white"))
+            p.drawText(box, Qt.AlignCenter, sub)
+
+        p.setClipping(False)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(qc(P["acc"], 110), 1))
+        p.drawRoundedRect(outline, 18, 18)
+        p.end()
+
+
+# ---------------- pages ----------------
+class Page(QScrollArea):
+    def __init__(self, main, title=None, sub=""):
+        super().__init__()
+        self.main = main
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.viewport().setObjectName("vp")
+        inner = QWidget()
+        inner.setObjectName("page")
+        self.setWidget(inner)
+        self.v = QVBoxLayout(inner)
+        self.v.setContentsMargins(26, 20, 26, 26)
+        self.v.setSpacing(14)
+        if title is not None:
+            self.head, self.subl = lab(title, "page"), lab(sub, "mut", wrap=True)
+            hv = QVBoxLayout()
+            hv.setSpacing(2)
+            hv.addWidget(self.head)
+            hv.addWidget(self.subl)
+            self.v.addLayout(hv)
+
+    def row(self, *widgets, stretch=None):
+        h = QHBoxLayout()
+        h.setSpacing(14)
+        for i, w in enumerate(widgets):
+            h.addWidget(w, (stretch or [1] * len(widgets))[i])
+        self.v.addLayout(h)
+        return h
+
+    def update_stats(self, s):
+        pass
+
+
+class HomePage(Page):
+    def __init__(self, main):
+        super().__init__(main)
+        self.banner = Banner()
+        self.v.addWidget(self.banner)
+        st = QHBoxLayout()
+        self.host, self.up = lab("", "b"), lab("", "mut")
+        st.addWidget(self.host)
+        st.addSpacing(10)
+        st.addWidget(self.up)
+        st.addStretch(1)
+        self.v.addLayout(st)
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.chips = {}
+        for name in ("Processor", "Memory", "Motherboard", "System"):
+            c = Chip(name)
+            c.hide()
+            self.chips[name] = c
+            chips.addWidget(c, 1)
+        self.v.addLayout(chips)
+        self.alerts = QVBoxLayout()
+        self.alerts.setSpacing(6)
+        self.v.addLayout(self.alerts)
+        self._alerts, self._build = None, None
+        g = QGridLayout()
+        g.setSpacing(12)
+        self.tCpu, self.tGpu, self.tRam, self.tVram = Tile("Processor"), Tile("Graphics"), Tile("Memory"), Tile("Video memory")
+        for i, t in enumerate((self.tCpu, self.tGpu, self.tRam, self.tVram)):
+            g.addWidget(t, 0, i)
+            g.setColumnStretch(i, 1)
+        self.v.addLayout(g)
+
+        net = Card("Network", "right now")
+        nh = QHBoxLayout()
+        nh.setSpacing(10)
+        self.down, self.upl = Stat("Download"), Stat("Upload")
+        nh.addWidget(self.down)
+        nh.addWidget(self.upl)
+        net.lay.addLayout(nh)
+        ph = Card("Phone", "")
+        self.ph_state = ph.add(lab("", wrap=True))
+        ph.lay.addStretch(1)
+        b = QHBoxLayout()
+        b.addWidget(btn("Pair a phone", "primary", lambda: main.go("Phone")))
+        b.addStretch(1)
+        ph.lay.addLayout(b)
+        self.row(net, ph, stretch=[3, 2])
+        self.v.addStretch(1)
+
+    def update_stats(self, s):
+        B, g = s["build"], s["gpu"]
+        key = repr(B)
+        if key != self._build:
+            self._build = key
+            self.banner.set_build(B)
+            vals = {"Processor": B["cpu"] + (" ({} cores, {} threads)".format(B["cores"], B["threads"]) if B["cpu"] and B["cores"] else ""),
+                    "Memory": "{} GB {}".format(B["ram_gb"], B["ram_type"]).strip() if B["ram_gb"] else "",
+                    "Motherboard": B["board"], "System": B["os"]}
+            for name, c in self.chips.items():
+                c.val.setText(vals[name])
+                c.setVisible(bool(vals[name]))
+        self.host.setText(s["host"])
+        self.up.setText(fmt_up(s["uptime"]))
+
+        cpu = s["cpu"]
+        extra = [num(s["cpu_temp"], " °C") if s["cpu_temp"] is not None else "",
+                 num(s["cpu_power"], " W") if s["cpu_power"] is not None else ""]
+        self.tCpu.set(cpu, load_word(cpu), level(cpu, 70, 90), DOT.join(x for x in extra if x))
+        if g:
+            self.banner.load = g["load"] or 0
+            extra = [num(g["power"], " W") if g["power"] is not None else "",
+                     "{} MHz".format(g["clock"]) if g["clock"] is not None else ""]
+            self.tGpu.set(g["load"], load_word(g["load"]), level(g["load"], 70, 95), DOT.join(x for x in extra if x))
+            vp = g["vram_used"] / g["vram_total"] * 100 if g.get("vram_total") else None
+            vgb = B["vram_gb"] or (round(g["vram_total"]) if g.get("vram_total") else 0)
+            self.tVram.set(vp, mem_word(vp), level(vp, 85, 95),
+                           "{:.1f} of {} GB".format(g["vram_used"], vgb) if vp is not None else "")
         else:
-            info["model"] = re.sub(r"(?i)^nvidia\s+|geforce\s+|\s+graphics$", "", n).strip() or n
-        return info
+            self.banner.load = 0
+            self.tGpu.set(None, DASH, "ok", "no live data")
+            self.tVram.set(None, DASH, "ok", "")
+        rt = B["ram_gb"] or round(s["ram_total"])
+        self.tRam.set(s["ram"], mem_word(s["ram"]), level(s["ram"], 90, 97), "{:.1f} of {} GB".format(s["ram_used"], rt))
+        self.down.val.setText(num(s["down"], " MB/s", 2))
+        self.upl.val.setText(num(s["up"], " MB/s", 2))
 
-    if "radeon" in low or re.search(r"\bamd\b", low) and "ryzen" not in low:
-        info.update(brand="amd", vendor="AMD", family="Radeon")
-        m = re.search(r"\bRX\s*(\d{3,4})\s*(XTX|XT|GRE|M|S)?\b", n, re.I)
-        pro = re.search(r"\bPRO\s+([WV]?\d{3,4}\w*)", n, re.I)
-        igpu = re.search(r"\bRadeon\s+(\d{3}M)\b", n, re.I)
-        if m:
-            num = int(m.group(1))
-            info["model"] = "RX " + m.group(1) + (" " + m.group(2).upper() if m.group(2) else "")
-            if num >= 9000:
-                info["arch"] = "RDNA 4"
-            elif num >= 7000:
-                info["arch"] = "RDNA 3"
-            elif num >= 6000:
-                info["arch"] = "RDNA 2"
-            elif num >= 5000:
-                info["arch"] = "RDNA"
+        key = repr(s["alerts"])
+        if key != self._alerts:
+            self._alerts = key
+            clear(self.alerts)
+            for a in s["alerts"]:
+                w = QLabel("⚠  " + a["msg"])
+                w.setObjectName("alert_" + a["level"])
+                self.alerts.addWidget(w)
+
+        if not core.SERVER["up"]:
+            self.ph_state.setText("Phone access is off: " + core.SERVER["error"])
+        else:
+            live = [v for v in core.PHONES.values() if time.time() - v["seen"] < 60]
+            self.ph_state.setText("{} connected right now.".format(", ".join(v["device"] for v in live)) if live else
+                                  "Scan a QR code once and your phone can watch and control this PC.")
+
+
+class GraphicsPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Graphics card", "")
+        c = Card()
+        self.v.addWidget(c)
+        self.load, self.bLoad = c.kv("Load", bar=True)
+        r = QHBoxLayout()
+        r.setSpacing(10)
+        self.pow, self.clk, self.tmp = Stat("Power"), Stat("Core clock"), Stat("Temperature")
+        for w in (self.pow, self.clk, self.tmp):
+            r.addWidget(w)
+        c.lay.addLayout(r)
+        c.lay.addSpacing(8)
+        self.powpct, self.bPow = c.kv("Power vs limit", bar=True)
+        self.vram, self.bVram = c.kv("Video memory", bar=True)
+        self.fan = c.kv("Fan speed")
+        self.mclk = c.kv("Memory clock")
+        self.note = c.add(lab("", "note", wrap=True))
+        self.note.hide()
+        h = Card("History", "last 2 minutes")
+        self.v.addWidget(h)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        self.hLoad, self.hTemp = Spark(110), Spark(110)
+        grid.addWidget(lab("Load %", "small"), 0, 0)
+        grid.addWidget(lab("Temperature °C", "small"), 0, 1)
+        grid.addWidget(self.hLoad, 1, 0)
+        grid.addWidget(self.hTemp, 1, 1)
+        h.lay.addLayout(grid)
+        self.v.addStretch(1)
+
+    def update_stats(self, s):
+        g, B = s["gpu"], s["build"]
+        gi = B.get("gpu") or {}
+        self.head.setText(gi.get("raw") or (g or {}).get("name") or "Graphics card")
+        bits = [gi.get("arch") or "", "{} GB video memory".format(B["vram_gb"]) if B.get("vram_gb") else "",
+                "via LibreHardwareMonitor" if g and g["source"] == "lhm" else ""]
+        self.subl.setText(DOT.join(x for x in bits if x))
+        if not g:
+            self.note.setText("No live graphics data yet. NVIDIA cards need the NVIDIA driver (nvidia-ml-py). AMD and Intel "
+                              "cards need LibreHardwareMonitor running with Options > Remote Web Server turned on.")
+            self.note.show()
+            return
+        self.note.hide()
+        self.load.setText(num(g["load"], "%"))
+        self.bLoad.set(g["load"], level(g["load"], 70, 95))
+        self.pow.val.setText(num(g["power"], " W"))
+        self.pow.sub.setText(("limit {:.0f} W".format(g["power_limit"]) if g["power_limit"] else "limit unknown")
+                             + DOT + "peak {:.0f} W".format(g.get("peak_power") or 0))
+        self.clk.val.setText(num(g["clock"], " MHz"))
+        self.clk.sub.setText("max {} MHz".format(g["clock_max"]) if g["clock_max"] else " ")
+        self.tmp.val.setText(num(g["temp"], " °C"))
+        self.tmp.sub.setText(temp_word(g["temp"], 80, 88) + DOT + "peak {} °C".format(g.get("peak_temp"))
+                             if g["temp"] is not None else " ")
+        pp = g["power"] / g["power_limit"] * 100 if g["power"] is not None and g["power_limit"] else None
+        self.powpct.setText(num(pp, "% of limit"))
+        self.bPow.set(pp, level(pp, 90, 98))
+        vp = g["vram_used"] / g["vram_total"] * 100 if g.get("vram_total") else None
+        vgb = B["vram_gb"] or (round(g["vram_total"]) if g.get("vram_total") else 0)
+        self.vram.setText("{:.1f} of {} GB".format(g["vram_used"], vgb) if vp is not None else DASH)
+        self.bVram.set(vp, level(vp, 85, 95))
+        self.fan.setText(num(g["fan"], "%"))
+        self.mclk.setText(num(g["mem_clock"], " MHz"))
+        self.hLoad.push(g["load"], level(g["load"], 70, 95))
+        self.hTemp.push(g["temp"], level(g["temp"], 80, 88))
+
+
+class CoreCell(QWidget):
+    def __init__(self, i):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(3)
+        h = QHBoxLayout()
+        h.addWidget(lab("Core {}".format(i), "small"))
+        h.addStretch(1)
+        self.pct = lab("", "small")
+        h.addWidget(self.pct)
+        v.addLayout(h)
+        self.bar = Bar(6)
+        v.addWidget(self.bar)
+
+
+class ProcessorPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Processor", "")
+        c = Card()
+        self.v.addWidget(c)
+        self.load, self.bLoad = c.kv("Load", bar=True)
+        self.temp = c.kv("Temperature")
+        self.power = c.kv("Package power")
+        self.note = c.add(lab("Temperature and power need LibreHardwareMonitor. Run it as administrator and turn on "
+                              "Options > Remote Web Server.", "note", wrap=True))
+        cc = Card("Cores", "load per thread")
+        self.v.addWidget(cc)
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(16)
+        self.grid.setVerticalSpacing(10)
+        cc.lay.addLayout(self.grid)
+        self.cells = []
+        h = Card("History", "last 2 minutes")
+        self.v.addWidget(h)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        self.hLoad, self.hTemp = Spark(110), Spark(110)
+        grid.addWidget(lab("Load %", "small"), 0, 0)
+        grid.addWidget(lab("Temperature °C", "small"), 0, 1)
+        grid.addWidget(self.hLoad, 1, 0)
+        grid.addWidget(self.hTemp, 1, 1)
+        h.lay.addLayout(grid)
+        self.v.addStretch(1)
+
+    def update_stats(self, s):
+        B = s["build"]
+        self.head.setText(B["cpu"] or "Processor")
+        self.subl.setText("{} cores, {} threads".format(B["cores"], B["threads"]) if B["cores"] else "")
+        cpu, t = s["cpu"], s["cpu_temp"]
+        self.load.setText(num(cpu, "%"))
+        self.bLoad.set(cpu, level(cpu, 70, 90))
+        self.temp.setText(num(t, " °C") + DOT + temp_word(t, 85, 92) if t is not None else "not available")
+        self.power.setText(num(s["cpu_power"], " W") if s["cpu_power"] is not None else "not available")
+        self.note.setVisible(t is None)
+        cores = s["cores"] or []
+        if len(cores) != len(self.cells):
+            clear(self.grid)
+            self.cells = [CoreCell(i) for i in range(len(cores))]
+            cols = 8 if len(cores) > 16 else 4
+            for i, cell in enumerate(self.cells):
+                self.grid.addWidget(cell, i // cols, i % cols)
+        for cell, v in zip(self.cells, cores):
+            cell.pct.setText("{:.0f}%".format(v))
+            cell.bar.set(v, level(v, 70, 90))
+        self.hLoad.push(cpu, level(cpu, 70, 90))
+        self.hTemp.push(t, level(t, 85, 92))
+
+
+class DriveRow(QWidget):
+    def __init__(self, mount):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 4, 0, 4)
+        v.setSpacing(5)
+        h = QHBoxLayout()
+        h.addWidget(lab(mount, "mut"))
+        h.addStretch(1)
+        self.val = lab("", "b")
+        h.addWidget(self.val)
+        v.addLayout(h)
+        self.bar = Bar()
+        v.addWidget(self.bar)
+
+
+class MemoryPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Memory and drives", "")
+        c = Card("Memory")
+        self.v.addWidget(c)
+        self.used, self.bar = c.kv("In use", bar=True)
+        self.free = c.kv("Free")
+        c.add(lab("Last 2 minutes", "small"))
+        self.hist = c.add(Spark(90))
+        d = Card("Drives")
+        self.v.addWidget(d)
+        self.dl = QVBoxLayout()
+        self.dl.setSpacing(4)
+        d.lay.addLayout(self.dl)
+        self.rows, self._mounts = {}, None
+        self.v.addStretch(1)
+
+    def update_stats(self, s):
+        B = s["build"]
+        rt = B["ram_gb"] or round(s["ram_total"])
+        self.subl.setText("{} GB {}".format(rt, B["ram_type"]).strip())
+        lv = level(s["ram"], 90, 97)
+        self.used.setText("{:.0f}%{}{:.1f} of {} GB".format(s["ram"], DOT, s["ram_used"], rt))
+        self.bar.set(s["ram"], lv)
+        self.free.setText("{:.1f} GB".format(max(0.0, s["ram_total"] - s["ram_used"])))
+        self.hist.push(s["ram"], lv)
+        mounts = [x["mount"] for x in s["disks"]]
+        if mounts != self._mounts:
+            self._mounts = mounts
+            clear(self.dl)
+            self.rows = {m: DriveRow(m) for m in mounts}
+            for m in mounts:
+                self.dl.addWidget(self.rows[m])
+        for x in s["disks"]:
+            r = self.rows[x["mount"]]
+            r.val.setText("{:.0f} of {:.0f} GB{}{:.0f} GB free".format(x["used"], x["total"], DOT, x["total"] - x["used"]))
+            r.bar.set(x["pct"], level(x["pct"], 85, 95))
+
+
+class ProcRow(QWidget):
+    def __init__(self, page):
+        super().__init__()
+        self.pid, self.pname = 0, ""
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 2, 0, 2)
+        self.name, self.pidl, self.mem = lab("", "b"), lab("", "small"), lab("", "b")
+        h.addWidget(self.name)
+        h.addWidget(self.pidl)
+        h.addStretch(1)
+        h.addWidget(self.mem)
+        b = btn("End", "x", lambda: page.end(self.pid, self.pname))
+        b.setToolTip("End this app")
+        h.addWidget(b)
+
+
+class AppsPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Apps", "The programs using the most memory right now.")
+        c = Card("Biggest memory users", "% of total memory")
+        self.v.addWidget(c)
+        self.rows = [c.add(ProcRow(self)) for _ in range(8)]
+        c.add(lab("Windows system processes are protected and can't be ended from here.", "note", wrap=True))
+        self.v.addStretch(1)
+
+    def update_stats(self, s):
+        for row, p in zip(self.rows, s["top"] + [None] * 8):
+            row.setVisible(p is not None)
+            if p:
+                row.pid, row.pname = p["pid"], p["name"] or "?"
+                row.name.setText(row.pname)
+                row.pidl.setText("#{}".format(p["pid"]))
+                row.mem.setText("{}%".format(p["mem"]))
+
+    def end(self, pid, name):
+        if not self.main.confirm("End {}?".format(name), "Unsaved work in it will be lost.", "End app"):
+            return
+        self.main.run(lambda: core.kill_process(pid, name), lambda r: self.main.toast(r[1]))
+
+
+class AIPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Local AI", "Ollama runs AI models on your graphics card.")
+        c = Card("Ollama")
+        self.v.addWidget(c)
+        self.state = c.kv("Status")
+        self.list = QVBoxLayout()
+        self.list.setSpacing(6)
+        c.lay.addSpacing(6)
+        c.lay.addLayout(self.list)
+        self.last = c.add(lab("", "note", wrap=True))
+        self.v.addStretch(1)
+        self.sig, self.busy = None, False
+
+    def update_stats(self, s):
+        a = s["ai"]
+        self.state.setText("running" if a.get("up") else "not running")
+        loaded = {m["name"]: m["vram"] for m in a.get("loaded", [])}
+        sig = (a.get("up"), tuple(a.get("installed", [])), tuple(sorted(loaded.items())), self.busy)
+        if sig != self.sig:
+            self.sig = sig
+            clear(self.list)
+            if not a.get("up"):
+                b = btn("Start Ollama", "primary", lambda: self.act("start", ""))
+                b.setEnabled(not self.busy)
+                h = QHBoxLayout()
+                h.addWidget(b)
+                h.addStretch(1)
+                self.list.addLayout(h)
             else:
-                info["arch"] = "Polaris"
-        elif pro:
-            info["model"] = "PRO " + pro.group(1).upper()
-            info["family"] = "Radeon PRO"
-            info["arch"] = {"7": "RDNA 3", "6": "RDNA 2"}.get(pro.group(1).lstrip("WVwv")[:1], "")
-        elif igpu:
-            info["model"] = "Radeon " + igpu.group(1).upper()
-            info["tag"] = "Integrated"
-        elif re.search(r"radeon\s+graphics$", low):
-            info["model"] = "Radeon Graphics"
-            info["tag"] = "Integrated"
-        else:
-            info["model"] = re.sub(r"(?i)^amd\s+|^radeon\s+|\s+graphics$", "", n).strip() or n
-            info["model"] = "Radeon " + info["model"] if info["model"] != n else n
-        return info
+                if not a.get("installed"):
+                    self.list.addWidget(lab("No models yet. Install one with: ollama pull <model>", "note"))
+                for name in a.get("installed", []):
+                    on = name in loaded
+                    h = QHBoxLayout()
+                    h.addWidget(lab(name, "b"))
+                    if on:
+                        h.addWidget(lab("using {:.1f} GB".format(loaded[name]), "small"))
+                    h.addStretch(1)
+                    for text, action in (("Unload" if on else "Load", "unload" if on else "load"), ("Speed test", "bench")):
+                        b = btn(text, None, lambda _=False, ac=action, n=name: self.act(ac, n))
+                        b.setEnabled(not self.busy)
+                        h.addWidget(b)
+                    self.list.addLayout(h)
+                h = QHBoxLayout()
+                b = btn("Stop Ollama", "danger", lambda: self.act("stop", ""))
+                b.setEnabled(not self.busy)
+                h.addWidget(b)
+                h.addStretch(1)
+                self.list.addSpacing(8)
+                self.list.addLayout(h)
+        last = a.get("last") or {}
+        self.last.setText("Last speed test: {}, {} tokens per second ({} ago)".format(
+            last["model"], last["tps"], ago(last["t"]).replace(" ago", "")) if last.get("tps") else "")
 
-    if "intel" in low or re.search(r"\barc\b", low):
-        info.update(brand="intel", vendor="Intel", family="Arc")
-        m = re.search(r"\bArc\s+(?:Pro\s+)?([AB]\d{3}[A-Z]?)", n, re.I)
-        if m:
-            info["model"] = "Arc " + m.group(1).upper()
-            info["arch"] = "Battlemage" if m.group(1).upper().startswith("B") else "Alchemist"
-        elif re.search(r"\barc\b", low):
-            info["model"] = "Arc Graphics"
-            info["tag"] = "Integrated"
-        else:
-            info["family"] = "Graphics"
-            m2 = re.search(r"\b(UHD|Iris(?: Xe)?|HD)\s+Graphics\s*(\d+)?", n, re.I)
-            info["model"] = (m2.group(1) + (" " + m2.group(2) if m2.group(2) else "")) if m2 else \
-                re.sub(r"(?i)^intel\s+", "", n)
-            info["tag"] = "Integrated"
-        return info
-
-    info["model"] = n
-    return info
-
-
-def gpu_rank(name):
-    """Prefer a real graphics card over the CPU's built-in graphics or virtual adapters."""
-    low = (name or "").lower()
-    if not low or re.search(r"virtual|parsec|basic|remote|mirror|meta |vmware|citrix|idd|displaylink", low):
-        return 0
-    return 1 if identify_gpu(name)["tag"] == "Integrated" else 3
-
-
-def clean_cpu(name):
-    n = re.sub(r"\((?:R|TM)\)", "", name or "", flags=re.I)
-    n = re.sub(r"\s+CPU\b.*$", "", n)
-    n = re.sub(r"\s*@.*$", "", n)
-    n = re.sub(r"\b\d+(?:st|nd|rd|th) Gen\b", "", n)
-    n = re.sub(r"\b\d+-Core Processor\b|\bProcessor\b|\bWith Radeon.*$", "", n, flags=re.I)
-    n = re.sub(r"^\s*(AMD|Intel)\s+", "", n.strip(), flags=re.I)
-    n = re.sub(r"\s+", " ", n).strip()
-    if re.match(r"i[3579]-", n):
-        n = "Core " + n
-    return n
-
-
-def clean_board(maker, product):
-    maker = (maker or "").strip()
-    for old, new in (("ASUSTeK COMPUTER INC.", "ASUS"), ("Micro-Star International Co., Ltd.", "MSI"),
-                     ("Gigabyte Technology Co., Ltd.", "GIGABYTE"), ("ASRock", "ASRock")):
-        if maker.lower() == old.lower():
-            maker = new
-    maker = re.sub(r"(?i),?\s*(inc\.?|co\.?,? ltd\.?|technology|computer)\b", "", maker).strip()
-    return (maker + " " + (product or "").strip()).strip()
-
-
-BUILD = {"ready": False, "host": platform.node(), "gpu": identify_gpu(""), "vram_gb": 0, "cpu": "",
-         "cores": psutil.cpu_count(logical=False) or 0, "threads": psutil.cpu_count() or 0,
-         "ram_gb": int(math.ceil(psutil.virtual_memory().total / 2**30 / 4) * 4),
-         "ram_type": "", "board": "", "os": ""}
-RAM_TYPES = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 34: "DDR5"}
-
-
-def _reg_cpu():
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
-            return winreg.QueryValueEx(k, "ProcessorNameString")[0]
-    except Exception:
-        pass
-    try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return platform.processor()
-
-
-def _reg_vram_gb(name):
-    """The graphics driver stores the true VRAM size in the registry (WMI caps at 4 GB)."""
-    try:
-        import winreg
-        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
-            for i in range(40):
-                try:
-                    sub = winreg.EnumKey(k, i)
-                except OSError:
-                    break
-                if not sub.isdigit():
-                    continue
-                try:
-                    with winreg.OpenKey(k, sub) as sk:
-                        desc = str(winreg.QueryValueEx(sk, "DriverDesc")[0])
-                        if desc.lower() not in name.lower() and name.lower() not in desc.lower():
-                            continue
-                        v = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")[0]
-                        if isinstance(v, (bytes, bytearray)):
-                            v = int.from_bytes(v, "little")
-                        if v:
-                            return int(round(v / 2**30))
-                except OSError:
-                    continue
-    except Exception:
-        pass
-    return 0
-
-
-PS_CMD = ("$ErrorActionPreference='SilentlyContinue';"
-          "$g=@(Get-CimInstance Win32_VideoController|Select-Object Name);"
-          "$m=@(Get-CimInstance Win32_PhysicalMemory|Select-Object SMBIOSMemoryType,ConfiguredClockSpeed,Speed);"
-          "$b=Get-CimInstance Win32_BaseBoard|Select-Object Manufacturer,Product;"
-          "$o=(Get-CimInstance Win32_OperatingSystem).Caption;"
-          "[pscustomobject]@{gpus=$g;ram=$m;board=$b;os=$o}|ConvertTo-Json -Compress -Depth 4")
-
-
-def _as_list(x):
-    return x if isinstance(x, list) else ([x] if x else [])
-
-
-def detect_build():
-    """Runs once in the background. Everything is optional: missing pieces are simply left out."""
-    info = {}
-    if os.name == "nt":
-        try:
-            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_CMD],
-                               capture_output=True, text=True, timeout=40, creationflags=NOWIN)
-            info = json.loads(r.stdout or "{}")
-        except Exception:
-            info = {}
-    try:
-        names = [g.get("Name", "") for g in _as_list(info.get("gpus"))]
-        if GPU:
-            n = pynvml.nvmlDeviceGetName(GPU)
-            gname = n.decode() if isinstance(n, bytes) else n
-        else:
-            gname = max(names, key=gpu_rank) if names and max(map(gpu_rank, names)) else ""
-        BUILD["gpu"] = identify_gpu(gname)
-        if GPU:
-            try:
-                BUILD["vram_gb"] = int(round(pynvml.nvmlDeviceGetMemoryInfo(GPU).total / 2**30))
-            except Exception:
-                pass
-        if not BUILD["vram_gb"] and gname:
-            BUILD["vram_gb"] = _reg_vram_gb(gname)
-        BUILD["cpu"] = clean_cpu(_reg_cpu())
-        mods = _as_list(info.get("ram"))
-        types = [RAM_TYPES.get(int(m.get("SMBIOSMemoryType") or 0), "") for m in mods]
-        speeds = [int(m.get("ConfiguredClockSpeed") or m.get("Speed") or 0) for m in mods]
-        if types and types[0]:
-            BUILD["ram_type"] = types[0] + ("-" + str(max(speeds)) if max(speeds) else "")
-        bd = info.get("board") or {}
-        BUILD["board"] = clean_board(bd.get("Manufacturer"), bd.get("Product"))
-        BUILD["os"] = re.sub(r"(?i)^microsoft\s+", "", info.get("os") or "")
-    finally:
-        BUILD["ready"] = True
-
-
-# ---------------- LibreHardwareMonitor (CPU temp/power, plus AMD/Intel graphics) ----------------
-_lhm = {"t": 0, "data": {}}
-CPU_RE = re.compile(r"ryzen|threadripper|epyc|athlon|xeon|pentium|celeron|\bcore\b|\bi[3579]-|ultra \d", re.I)
-GPU_RE = re.compile(r"radeon|geforce|\brtx\b|\bgtx\b|\barc\b|graphics|quadro", re.I)
-
-
-def _num(txt):
-    m = re.search(r"-?\d+(?:[.,]\d+)?", txt or "")
-    return float(m.group(0).replace(",", ".")) if m else None
-
-
-def parse_lhm(tree):
-    out, gpus = {}, []
-
-    def walk(node, kind, grp, rec):
-        kids = node.get("Children", [])
-        name, vtxt = node.get("Text", ""), node.get("Value", "") or ""
-        if kids and kind is None:
-            img = str(node.get("ImageURL", ""))
-            if img.endswith("cpu.png"):
-                kind = "cpu"
-            elif GPU_RE.search(name):
-                kind = "gpu"
-                rec = {"name": name}
-                gpus.append(rec)
-            elif CPU_RE.search(name):
-                kind = "cpu"
-        elif kids and kind:
-            grp = name
-        for ch in kids:
-            walk(ch, kind, grp, rec)
-        if kids or not kind or not vtxt:
+    def act(self, action, model):
+        if action == "stop" and not self.main.confirm("Stop Ollama?", "All loaded models will be unloaded.", "Stop Ollama"):
             return
-        val = _num(vtxt)
-        if val is None:
+        self.busy = True
+        self.main.toast("Testing speed, this can take a minute..." if action == "bench" else "Working...")
+
+        def done(r):
+            self.busy = False
+            self.main.toast(r[1])
+            self.main.poll()
+        self.main.run(lambda: core.ai_action(action, model), done)
+        self.main.poll()
+
+
+class PhonePage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Phone", "Scan once per phone, then in Chrome choose menu > Add to Home screen. "
+                                        "The phone gets the full dashboard and can control this PC with the PIN.")
+        self.qr1, self.qr2 = QR(), QR()
+        c1 = Card("On your Wi-Fi")
+        c1.lay.addWidget(self.qr1, 0, Qt.AlignHCenter)
+        self.url1 = c1.add(lab("", "url", wrap=True, select=True))
+        b = QHBoxLayout()
+        b.addWidget(btn("Copy link", None, lambda: self.copy(self.url1.text())))
+        b.addStretch(1)
+        c1.lay.addLayout(b)
+        c2 = Card("Away from home (Tailscale)")
+        self.ts_box = QWidget()
+        tv = QVBoxLayout(self.ts_box)
+        tv.setContentsMargins(0, 0, 0, 0)
+        tv.addWidget(self.qr2, 0, Qt.AlignHCenter)
+        self.url2 = lab("", "url", wrap=True, select=True)
+        tv.addWidget(self.url2)
+        c2.add(self.ts_box)
+        self.ts_help = c2.add(lab("Install Tailscale on this PC and your phone and sign in to the same account. "
+                                  "A second QR code appears here, and it works from anywhere.", "mut", wrap=True))
+        c2.lay.addStretch(1)
+        self.row(c1, c2)
+
+        pin = Card("Control PIN", "unlocks power buttons and ending apps on the phone")
+        self.v.addWidget(pin)
+        h = QHBoxLayout()
+        self.pin = lab("", "pin")
+        f = QFont(UI_FONT)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 6)
+        self.pin.setFont(f)
+        h.addWidget(self.pin)
+        h.addStretch(1)
+        self.show_b = btn("Show", None, self.toggle_pin)
+        h.addWidget(self.show_b)
+        pin.lay.addLayout(h)
+        h = QHBoxLayout()
+        self.new = QLineEdit()
+        self.new.setPlaceholderText("New PIN (4-12 digits)")
+        self.new.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new.setMaxLength(12)
+        self.new.returnPressed.connect(self.change_pin)
+        h.addWidget(self.new, 1)
+        h.addWidget(btn("Change PIN", "primary", self.change_pin))
+        pin.lay.addLayout(h)
+        self.shown = False
+
+        ph = Card("Paired phones", "")
+        self.v.addWidget(ph)
+        self.phones = ph.add(lab("", wrap=True))
+        ph.add(lab("Phones stay paired until you unpair them. Unpairing makes every phone scan a new QR code.", "note", wrap=True))
+        h = QHBoxLayout()
+        h.addWidget(btn("Unpair all phones", "danger", self.unpair))
+        h.addStretch(1)
+        ph.lay.addLayout(h)
+        self.server = lab("", "note", wrap=True)
+        self.v.addWidget(self.server)
+        self.v.addStretch(1)
+        self.refresh()
+
+    def refresh(self):
+        u1 = core.phone_url()
+        self.qr1.set(u1)
+        self.url1.setText(u1)
+        ts = core.tailscale_ip()
+        self.ts_box.setVisible(bool(ts))
+        self.ts_help.setVisible(not ts)
+        if ts:
+            u2 = core.phone_url(ts)
+            self.qr2.set(u2)
+            self.url2.setText(u2)
+        self.pin.setText(core.CFG["pin"] if self.shown else "•" * len(core.CFG["pin"]))
+        self.server.setText("Phone server: listening on port {}.".format(core.PORT) if core.SERVER["up"]
+                            else "Phone access is off. " + core.SERVER["error"])
+
+    def showEvent(self, e):
+        self.refresh()
+        super().showEvent(e)
+
+    def copy(self, text):
+        QApplication.clipboard().setText(text)
+        self.main.toast("Link copied")
+
+    def toggle_pin(self):
+        self.shown = not self.shown
+        self.show_b.setText("Hide" if self.shown else "Show")
+        self.refresh()
+
+    def change_pin(self):
+        ok, msg = core.set_pin(self.new.text())
+        self.main.toast(msg)
+        if ok:
+            self.new.clear()
+            self.refresh()
+
+    def unpair(self):
+        if self.main.confirm("Unpair all phones?", "Every phone will need to scan the new QR code again.", "Unpair"):
+            core.reset_pairing()
+            self.refresh()
+            self.main.toast("All phones unpaired. Scan the new QR code to pair again.")
+
+    def update_stats(self, s):
+        if not self.isVisible():
             return
-        if kind == "cpu":
-            if "°C" in vtxt:
-                score = 3 if ("Tctl" in name or "Package" in name) else 2 if ("Tdie" in name and "CCD" not in name) else 1 if ("Core" in name or "CCD" in name) else 0
-                if score and score > out.get("_ts", 0):
-                    out["cpu_temp"], out["_ts"] = val, score
-            elif vtxt.strip().endswith("W") and "Package" in name:
-                out["cpu_power"] = val
-        elif kind == "gpu" and rec is not None:
-            g = (grp or "").lower()
-            if g == "load" and name.endswith("GPU Core"):
-                rec["load"] = val
-            elif g == "temperatures" and name.endswith("GPU Core"):
-                rec["temp"] = val
-            elif g == "clocks" and name.endswith("GPU Core"):
-                rec["clock"] = val
-            elif g == "clocks" and name.endswith("GPU Memory"):
-                rec["mem_clock"] = val
-            elif g == "powers" and "power" not in rec or (g == "powers" and any(k in name for k in ("Package", "Total", "Board"))):
-                rec["power"] = val
-            elif g == "controls" and "Fan" in name:
-                rec["fan"] = val
-            elif g == "data" and "Memory" in name and ("Used" in name or "Total" in name):
-                gb = val / 1024 if "MB" in vtxt else val
-                rec["vram_used" if "Used" in name else "vram_total"] = gb
-
-    walk(tree, None, "", None)
-    out.pop("_ts", None)
-    out["gpus"] = gpus
-    return out
+        items = sorted(core.PHONES.items(), key=lambda kv: -kv[1]["seen"])
+        self.phones.setText("\n".join("{}  ·  {}  ·  {}".format(v["device"], ip, ago(v["seen"])) for ip, v in items)
+                            or "No phones have checked in since PC Monitor started.")
 
 
-def read_lhm():
-    if time.time() - _lhm["t"] < 1.5:
-        return _lhm["data"]
-    data = {}
-    try:
-        with urllib.request.urlopen(LHM_URL, timeout=1) as r:
-            data = parse_lhm(json.load(r))
-    except Exception:
-        pass
-    _lhm.update(t=time.time(), data=data)
-    return data
+class SettingsPage(Page):
+    def __init__(self, main):
+        super().__init__(main, "Settings", "")
+        c = Card("Startup and tray")
+        self.v.addWidget(c)
+        self.auto = c.add(QCheckBox("Start with Windows (opens quietly in the tray)"))
+        self.auto.setEnabled(os.name == "nt")
+        self.tray = c.add(QCheckBox("Keep running in the tray when I close the window"))
+        self.notify = c.add(QCheckBox("Show a pop-up when something is critical (too hot, power limit, memory full)"))
+        self.sync()
+        self.auto.toggled.connect(self.set_auto)
+        self.tray.toggled.connect(lambda on: self.save("close_to_tray", on))
+        self.notify.toggled.connect(lambda on: self.save("notify", on))
 
+        s = Card("Sensors")
+        self.v.addWidget(s)
+        self.s_nv = s.kv("NVIDIA driver")
+        self.s_lhm = s.kv("LibreHardwareMonitor")
+        self.s_ai = s.kv("Ollama")
+        s.add(lab("CPU temperature/power and AMD or Intel graphics come from LibreHardwareMonitor. Run it as "
+                  "administrator and turn on Options > Remote Web Server.", "note", wrap=True))
 
-# ---------------- GPU ----------------
-PEAK = {"power": 0.0, "temp": 0}
+        a = Card("About")
+        self.v.addWidget(a)
+        a.kv("Version").setText("PC Monitor " + core.VERSION)
+        a.kv("Phone server port").setText(str(core.PORT))
+        a.add(lab("Settings file: " + core.cfg_file(), "note", wrap=True, select=True))
+        self.v.addStretch(1)
 
+    def sync(self):
+        for box, val in ((self.auto, core.autostart_enabled()), (self.tray, core.CFG["close_to_tray"]),
+                         (self.notify, core.CFG["notify"])):
+            box.blockSignals(True)
+            box.setChecked(bool(val))
+            box.blockSignals(False)
 
-def _peaks(g):
-    if g["power"]:
-        PEAK["power"] = max(PEAK["power"], g["power"])
-    if g["temp"]:
-        PEAK["temp"] = max(PEAK["temp"], g["temp"])
-    g["peak_power"], g["peak_temp"] = PEAK["power"], PEAK["temp"]
-    return g
-
-
-def gpu_stats():
-    if GPU:
-        g = {"source": "nvml"}
-
-        def try_(key, fn):
-            try:
-                g[key] = fn()
-            except Exception:
-                g[key] = None
-
-        name = pynvml.nvmlDeviceGetName(GPU)
-        g["name"] = name.decode() if isinstance(name, bytes) else name
-        try_("temp", lambda: pynvml.nvmlDeviceGetTemperature(GPU, pynvml.NVML_TEMPERATURE_GPU))
-        try_("load", lambda: pynvml.nvmlDeviceGetUtilizationRates(GPU).gpu)
-        try_("power", lambda: pynvml.nvmlDeviceGetPowerUsage(GPU) / 1000)
-        try_("power_limit", lambda: pynvml.nvmlDeviceGetEnforcedPowerLimit(GPU) / 1000)
-        try_("fan", lambda: pynvml.nvmlDeviceGetFanSpeed(GPU))
-        try_("clock", lambda: pynvml.nvmlDeviceGetClockInfo(GPU, pynvml.NVML_CLOCK_GRAPHICS))
-        try_("clock_max", lambda: pynvml.nvmlDeviceGetMaxClockInfo(GPU, pynvml.NVML_CLOCK_GRAPHICS))
-        try_("mem_clock", lambda: pynvml.nvmlDeviceGetClockInfo(GPU, pynvml.NVML_CLOCK_MEM))
+    def set_auto(self, on):
         try:
-            m = pynvml.nvmlDeviceGetMemoryInfo(GPU)
-            g["vram_used"], g["vram_total"] = m.used / 2**30, m.total / 2**30
-        except Exception:
-            g["vram_used"] = g["vram_total"] = None
-        return _peaks(g)
-    # AMD / Intel: take the numbers from LibreHardwareMonitor if it is running
-    cands = read_lhm().get("gpus") or []
-    if not cands:
-        return None
-    r = max(cands, key=lambda c: gpu_rank(c.get("name")))
-    g = {"source": "lhm", "name": r.get("name", ""), "temp": r.get("temp"), "load": r.get("load"),
-         "power": r.get("power"), "power_limit": None, "fan": r.get("fan"), "clock": r.get("clock"),
-         "clock_max": None, "mem_clock": r.get("mem_clock"),
-         "vram_used": r.get("vram_used"), "vram_total": r.get("vram_total")}
-    for k in ("temp", "load", "clock", "mem_clock", "fan"):
-        if g[k] is not None:
-            g[k] = int(round(g[k]))
-    return _peaks(g)
-
-
-# ---------------- alerts + stats ----------------
-def build_alerts(s):
-    a = []
-    g = s["gpu"]
-    if g:
-        if g["power"] and g["power_limit"]:
-            f = g["power"] / g["power_limit"]
-            if f >= GPU_POWER_CRIT:
-                a.append({"level": "crit", "msg": f"GPU power at limit: {g['power']:.0f}W / {g['power_limit']:.0f}W"})
-            elif f >= GPU_POWER_WARN:
-                a.append({"level": "warn", "msg": f"GPU power high: {g['power']:.0f}W / {g['power_limit']:.0f}W"})
-        if g["temp"] is not None:
-            if g["temp"] >= GPU_TEMP_CRIT:
-                a.append({"level": "crit", "msg": f"GPU temp {g['temp']}\u00b0C"})
-            elif g["temp"] >= GPU_TEMP_WARN:
-                a.append({"level": "warn", "msg": f"GPU temp {g['temp']}\u00b0C"})
-    t = s.get("cpu_temp")
-    if t is not None:
-        if t >= CPU_TEMP_CRIT:
-            a.append({"level": "crit", "msg": f"CPU temp {t:.0f}\u00b0C"})
-        elif t >= CPU_TEMP_WARN:
-            a.append({"level": "warn", "msg": f"CPU temp {t:.0f}\u00b0C"})
-    if s["ram"] >= RAM_CRIT:
-        a.append({"level": "crit", "msg": f"RAM {s['ram']:.0f}% full"})
-    elif s["ram"] >= RAM_WARN:
-        a.append({"level": "warn", "msg": f"RAM {s['ram']:.0f}% full"})
-    return a
-
-
-
-# ---------------- Local AI (Ollama) ----------------
-AI_LAST = {}
-_ai_cache = {"t": 0, "data": {"up": False}}
-
-
-def ollama(path, payload=None, timeout=3):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(OLLAMA + path, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
-
-
-def ai_stats(force=False):
-    if not force and time.time() - _ai_cache["t"] < 3:
-        return _ai_cache["data"]
-    try:
-        ps = ollama("/api/ps", timeout=1)
-        tags = ollama("/api/tags", timeout=1)
-        loaded = [{"name": m.get("name"), "vram": m.get("size_vram", 0) / 1e9} for m in ps.get("models", [])]
-        data = {"up": True, "loaded": loaded,
-                "installed": [m.get("name") for m in tags.get("models", [])], "last": AI_LAST}
-    except Exception:
-        data = {"up": False}
-    _ai_cache.update(t=time.time(), data=data)
-    return data
-
-
-def ai_action(action, model):
-    if action == "start":
-        try:
-            subprocess.Popen(["ollama", "serve"], creationflags=NOWIN,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except FileNotFoundError:
-            return False, "Ollama not found. Install it from ollama.com"
-        return True, "Starting Ollama..."
-    if action == "stop":
-        subprocess.run(["taskkill", "/F", "/IM", "ollama.exe", "/IM", "ollama app.exe"],
-                       creationflags=NOWIN, capture_output=True)
-        ai_stats(force=True)
-        return True, "Stopped Ollama"
-    installed = ai_stats(force=True).get("installed", [])
-    if model not in installed:
-        return False, "Unknown model"
-    if action == "load":
-        ollama("/api/generate", {"model": model, "keep_alive": -1}, timeout=180)
-        ai_stats(force=True)
-        return True, f"Loaded {model}"
-    if action == "unload":
-        ollama("/api/generate", {"model": model, "keep_alive": 0}, timeout=30)
-        ai_stats(force=True)
-        return True, f"Unloaded {model}"
-    if action == "bench":
-        r = ollama("/api/generate", {"model": model, "stream": False,
-                                     "prompt": "Write a 150 word story about a robot.",
-                                     "options": {"num_predict": 200}}, timeout=180)
-        tps = r["eval_count"] / (r["eval_duration"] / 1e9)
-        AI_LAST.update(model=model, tps=round(tps, 1), t=time.time())
-        ai_stats(force=True)
-        return True, f"{model}: {tps:.1f} tokens/sec"
-    return False, "Unknown action"
-
-
-# ---------------- Remote control ----------------
-POWER = {
-    "lock": ["rundll32.exe", "user32.dll,LockWorkStation"],
-    "sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-    "restart": ["shutdown", "/r", "/t", "10"],
-    "shutdown": ["shutdown", "/s", "/t", "10"],
-    "cancel": ["shutdown", "/a"],
-}
-UNLOCK = {}   # token -> expiry time
-FAILS = []    # timestamps of wrong PINs
-
-
-def check_pin(pin):
-    """True = correct, False = wrong, None = locked out."""
-    now = time.time()
-    FAILS[:] = [t for t in FAILS if now - t < 60]
-    if len(FAILS) >= MAX_PIN_FAILS:
-        return None
-    if secrets.compare_digest(str(pin).encode(), CFG["pin"].encode()):
-        return True
-    FAILS.append(now)
-    return False
-
-
-def kill_process(pid, name):
-    if pid == os.getpid() or pid <= 4:
-        return False, "Refused: protected process"
-    try:
-        p = psutil.Process(pid)
-        pn = p.name()
-        if pn.lower() != name.lower():
-            return False, "That process changed. Refresh and try again"
-        if pn.lower() in CRITICAL:
-            return False, f"Refused: {pn} is a protected system process"
-        p.terminate()
-        try:
-            p.wait(2)
-        except psutil.TimeoutExpired:
-            p.kill()
-        return True, f"Ended {pn}"
-    except psutil.AccessDenied:
-        return False, "Access denied (that app needs admin rights)"
-    except psutil.NoSuchProcess:
-        return False, "Already closed"
-
-
-_net = {"t": time.time(), "c": psutil.net_io_counters()}
-_lock = threading.Lock()
-
-
-def get_stats():
-    with _lock:
-        now = time.time()
-        c = psutil.net_io_counters()
-        dt = max(now - _net["t"], 0.001)
-        down = (c.bytes_recv - _net["c"].bytes_recv) / dt
-        up = (c.bytes_sent - _net["c"].bytes_sent) / dt
-        _net["t"], _net["c"] = now, c
-
-    mem = psutil.virtual_memory()
-    disks = []
-    for p in psutil.disk_partitions(all=False):
-        if "cdrom" in p.opts or not p.fstype:
-            continue
-        try:
-            u = psutil.disk_usage(p.mountpoint)
-            disks.append({"mount": p.mountpoint, "pct": u.percent,
-                          "used": u.used / 1e9, "total": u.total / 1e9})
-        except Exception:
-            pass
-    top = sorted(psutil.process_iter(["pid", "name", "memory_percent"]),
-                 key=lambda p: p.info["memory_percent"] or 0, reverse=True)[:8]
-    lhm = read_lhm()
-    s = {
-        "host": platform.node(),
-        "cpu": _cpu["total"], "cores": _cpu["cores"],
-        "cpu_temp": lhm.get("cpu_temp"), "cpu_power": lhm.get("cpu_power"),
-        "ram": mem.percent, "ram_used": mem.used / 2**30, "ram_total": mem.total / 2**30,
-        "disks": disks, "down": down / 1e6, "up": up / 1e6,
-        "uptime": now - psutil.boot_time(), "gpu": gpu_stats(), "ai": ai_stats(), "build": BUILD,
-        "top": [{"pid": p.info["pid"], "name": p.info["name"],
-                 "mem": round(p.info["memory_percent"] or 0, 1)} for p in top],
-    }
-    s["alerts"] = build_alerts(s)
-    return s
-
-
-PAGE = r"""<!doctype html>
-<html lang="en" data-brand="generic"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a0914">
-<meta name="mobile-web-app-capable" content="yes">
-<link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&display=swap">
-<title>PC Monitor</title>
-<style>
-:root{--bg:#0a0914;--s1:rgba(255,255,255,.045);--s2:rgba(255,255,255,.08);--line:rgba(255,255,255,.09);--tx:#ece9f7;--mut:#9b97b3;
-  --ok:#3ee6a0;--warn:#ffc24b;--crit:#ff5a6e;
-  --acc:#b388ff;--acc2:#ff3ea5;--sun1:#ffd23f;--sun2:#ff3ea5;--sky1:#150a3b;--sky2:#5b1d7e;--glow:rgba(179,136,255,.55);color-scheme:dark}
-[data-brand=nvidia]{--acc:#8bff5a;--acc2:#1ee6d0;--sun1:#ffe45e;--sun2:#ff3ea5;--sky1:#12073a;--sky2:#6a1b8f;--glow:rgba(139,255,90,.5)}
-[data-brand=amd]{--acc:#ff5a4d;--acc2:#ff9d2e;--sun1:#fff07a;--sun2:#ff3b3b;--sky1:#260612;--sky2:#86173a;--glow:rgba(255,90,77,.55)}
-[data-brand=intel]{--acc:#4db8ff;--acc2:#8a7bff;--sun1:#a6f5ff;--sun2:#4d6bff;--sky1:#06123a;--sky2:#1d3f9a;--glow:rgba(77,184,255,.55)}
-*{box-sizing:border-box}
-body{margin:0;background:radial-gradient(900px 420px at 50% -60px,color-mix(in srgb,var(--sky2) 45%,transparent),transparent),var(--bg);
-  color:var(--tx);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;line-height:1.4;
-  -webkit-font-smoothing:antialiased;padding:max(14px,env(safe-area-inset-top)) 14px max(24px,env(safe-area-inset-bottom))}
-.wrap{max-width:1120px;margin:auto}
-h2{font-size:15px;font-weight:600;margin:0 0 12px;letter-spacing:.01em}
-small,.mut{color:var(--mut)} small{font-size:12px}
-button,input{font:inherit;color:var(--tx);background:var(--s2);border:1px solid var(--line);border-radius:10px;padding:8px 14px;min-height:38px}
-button{cursor:pointer;transition:background .15s,transform .1s,border-color .15s}
-button:hover{background:rgba(255,255,255,.12)} button:active{transform:scale(.97)}
-button:disabled{opacity:.5;cursor:wait}
-button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-.primary{background:var(--acc);color:#0a0914;border-color:transparent;font-weight:600}
-.primary:hover{background:var(--acc)}
-.danger{border-color:rgba(255,90,110,.45);color:#ffc2ca}
-.x{min-height:30px;padding:2px 10px;margin-left:8px;color:var(--crit);border-color:transparent;background:transparent}
-.x:hover{background:rgba(255,90,110,.15)}
-
-/* ---------- retro banner ---------- */
-.banner{position:relative;height:210px;border-radius:20px;overflow:hidden;isolation:isolate;
-  background:linear-gradient(180deg,var(--sky1) 0%,var(--sky2) 100%);border:1px solid color-mix(in srgb,var(--acc) 35%,transparent);
-  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 34px -8px var(--glow)}
-.stars{position:absolute;inset:0 0 40% 0;opacity:.8;
-  background:radial-gradient(1.2px 1.2px at 12% 22%,#fff,transparent),radial-gradient(1px 1px at 28% 60%,#fff,transparent),
-  radial-gradient(1.4px 1.4px at 46% 18%,#fff,transparent),radial-gradient(1px 1px at 63% 48%,#fff,transparent),
-  radial-gradient(1.2px 1.2px at 78% 14%,#fff,transparent),radial-gradient(1px 1px at 90% 55%,#fff,transparent),
-  radial-gradient(1px 1px at 36% 36%,#fff,transparent),radial-gradient(1px 1px at 8% 70%,#fff,transparent)}
-.sun{position:absolute;right:6%;bottom:calc(40% - 30px);width:min(150px,40%);aspect-ratio:1;z-index:0;filter:drop-shadow(0 0 22px var(--glow))}
-.floor{position:absolute;left:0;right:0;bottom:0;height:40%;overflow:hidden;perspective:240px;z-index:1;
-  background:linear-gradient(180deg,color-mix(in srgb,var(--sky1) 70%,#000),#07060f);
-  border-top:2px solid var(--acc);box-shadow:0 -1px 18px var(--glow),0 -1px 2px var(--acc)}
-.grid{position:absolute;left:-60%;right:-60%;top:0;height:260%;transform-origin:50% 0;transform:rotateX(64deg);
-  background-image:linear-gradient(var(--acc) 2px,transparent 2px),linear-gradient(90deg,var(--acc) 2px,transparent 2px);
-  background-size:54px 54px;opacity:.6;-webkit-mask-image:linear-gradient(180deg,transparent 0,#000 35%);mask-image:linear-gradient(180deg,transparent 0,#000 35%)}
-.scan{position:absolute;inset:0;z-index:3;pointer-events:none;mix-blend-mode:multiply;
-  background:repeating-linear-gradient(0deg,rgba(0,0,0,.28) 0 1px,transparent 1px 3px)}
-.bn-body{position:absolute;inset:0;z-index:2;padding:16px 20px}
-.bn-main{position:absolute;left:20px;right:20px;bottom:calc(40% + 8px)}
-.bn-top{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
-.bn-top span{padding:3px 10px;border:1px solid var(--acc);color:var(--acc);border-radius:4px;text-shadow:0 0 8px var(--glow);background:rgba(0,0,0,.25)}
-.bn-top .alt{border-color:var(--acc2);color:var(--acc2)}
-#bnTitle{margin:0;font-family:Orbitron,"Arial Black",Impact,system-ui,sans-serif;font-weight:900;font-style:italic;
-  text-transform:uppercase;letter-spacing:.015em;line-height:1;font-size:clamp(34px,9.5vw,72px);max-width:100%;
-  background:linear-gradient(180deg,#fff 0 44%,var(--acc) 50%,var(--acc2) 100%);-webkit-background-clip:text;background-clip:text;color:transparent;
-  filter:drop-shadow(0 0 16px var(--glow)) drop-shadow(0 3px 0 rgba(0,0,0,.55));transform:skewX(-6deg);transform-origin:0 100%;
-  white-space:nowrap;padding:4px 10px 4px 0}
-#bnTitle.long{font-size:clamp(26px,7vw,54px)} #bnTitle.xlong{font-size:clamp(20px,5.2vw,40px)}
-.bn-sub{position:absolute;left:20px;bottom:12px;max-width:calc(100% - 40px);font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:#fff;background:rgba(7,6,15,.72);padding:3px 10px;border-radius:4px;border:1px solid color-mix(in srgb,var(--acc) 40%,transparent)}
-
-/* ---------- header chips ---------- */
-.specs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 4px}
-.chip{display:flex;flex-direction:column;background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:7px 12px;min-width:0}
-.chip small{font-size:11px} .chip b{font-weight:600;font-size:13px;overflow-wrap:anywhere}
-.status{display:flex;align-items:center;gap:10px;margin:10px 2px 14px;color:var(--mut);font-size:13px}
-.live{display:inline-flex;align-items:center;gap:6px;color:var(--ok)} .live::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;animation:pulse 2s infinite}
-.live.off{color:var(--crit)} .live.off::before{animation:none}
-@keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
-
-/* ---------- alerts ---------- */
-.alert{padding:12px 14px;border-radius:12px;margin-bottom:8px;font-weight:600;font-size:14px;border:1px solid}
-.alert.warn{background:rgba(255,194,75,.12);border-color:rgba(255,194,75,.5);color:#ffe2a0}
-.alert.crit{background:rgba(255,90,110,.16);border-color:rgba(255,90,110,.6);color:#ffd0d6;animation:blink 1.2s infinite}
-@keyframes blink{50%{background:rgba(255,90,110,.3)}}
-
-/* ---------- summary tiles ---------- */
-.sum{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}
-.tile{background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:12px 14px;overflow:hidden;min-width:0}
-.t-h{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:13px;color:var(--mut)}
-.pill{font-style:normal;font-size:11px;padding:2px 9px;border-radius:99px;background:color-mix(in srgb,var(--c,var(--ok)) 18%,transparent);color:var(--c,var(--ok));white-space:nowrap;transition:color .3s,background .3s}
-.t-n{font-size:38px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1;margin-top:6px}
-.t-n u{text-decoration:none;font-size:18px;color:var(--mut);margin-left:2px}
-.t-s{font-size:12px;color:var(--mut);min-height:17px;font-variant-numeric:tabular-nums}
-.sp{display:block;width:100%;height:34px;margin-top:6px}
-.sp path.l{fill:none;stroke:var(--c,var(--ok));stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
-.sp path.a{fill:var(--c,var(--ok));opacity:.14}
-
-/* ---------- cards ---------- */
-.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px}
-.card{background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0}
-.card.wide{grid-column:1/-1}
-.hd{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:12px}
-.hd h2{margin:0}
-.kv{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;padding:6px 0;border-top:1px solid var(--line)}
-.kv:first-of-type{border-top:0} .kv>span:first-child{color:var(--mut)} .kv b{font-weight:600;font-variant-numeric:tabular-nums}
-.bar{height:8px;background:rgba(255,255,255,.08);border-radius:99px;overflow:hidden;margin:6px 0}
-.bar i{display:block;height:100%;width:0;border-radius:inherit;background:var(--c,var(--ok));transition:width .6s cubic-bezier(.2,.7,.2,1),background .4s}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 10px}
-.stat{background:rgba(0,0,0,.22);border:1px solid var(--line);border-radius:12px;padding:10px 12px;min-width:0}
-.stat small{display:block} .stat b{display:block;font-size:22px;font-variant-numeric:tabular-nums;margin:2px 0}
-.cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:8px 10px;margin-top:12px}
-.core small{display:flex;justify-content:space-between;font-size:11px;font-variant-numeric:tabular-nums}
-.core .bar{height:6px;margin:3px 0 0}
-.note{font-size:12px;color:var(--mut);margin-top:8px}
-.net{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.net .stat b{font-size:20px}
-.pin{display:flex;gap:8px} .pin input{flex:1;min-width:0}
-.btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:8px}
-.ai-row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)}
-.ai-row:first-of-type{border-top:0} .ai-row .b{display:flex;gap:6px}
-
-#toast{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translate(-50%,20px);opacity:0;pointer-events:none;
-  background:#1d1b2e;border:1px solid var(--acc);padding:10px 16px;border-radius:12px;max-width:90%;z-index:20;transition:opacity .25s,transform .25s}
-#toast.show{opacity:1;transform:translate(-50%,0)}
-dialog{background:#171528;color:var(--tx);border:1px solid var(--line);border-radius:16px;padding:20px;max-width:min(92vw,380px)}
-dialog::backdrop{background:rgba(5,4,12,.7);backdrop-filter:blur(3px)}
-dialog h3{margin:0 0 6px;font-size:17px} dialog p{margin:0 0 16px;color:var(--mut)}
-dialog .r{display:flex;gap:8px;justify-content:flex-end}
-
-@media(max-width:860px){.sum{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:520px){.banner{height:190px}.sun{width:92px;right:4%}.t-n{font-size:32px}.stats{gap:8px}.stat b{font-size:19px}.chip{flex:1 1 45%}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-</style></head><body>
-<div class="wrap">
-<header class="banner" id="banner">
-  <div class="stars"></div>
-  <svg class="sun" viewBox="0 0 200 200" aria-hidden="true"><defs>
-    <linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--sun1)"/><stop offset="1" style="stop-color:var(--sun2)"/></linearGradient>
-    <mask id="sm"><rect width="200" height="200" fill="#fff"/><rect y="112" width="200" height="4" fill="#000"/><rect y="130" width="200" height="6" fill="#000"/>
-      <rect y="149" width="200" height="8" fill="#000"/><rect y="168" width="200" height="11" fill="#000"/><rect y="188" width="200" height="14" fill="#000"/></mask></defs>
-    <circle cx="100" cy="100" r="96" fill="url(#sg)" mask="url(#sm)"/></svg>
-  <div class="floor"><div class="grid" id="grid"></div></div>
-  <div class="scan"></div>
-  <div class="bn-body">
-    <div class="bn-top"><span id="bnKick">Graphics</span><span class="alt" id="bnArch" hidden></span><span class="alt" id="bnTag" hidden></span></div>
-    <div class="bn-main"><h1 id="bnTitle">Detecting GPU</h1></div><div class="bn-sub" id="bnSub"></div>
-  </div>
-</header>
-
-<div class="status"><span class="live" id="live">Live</span><span id="host">PC</span><span id="up"></span></div>
-<div class="specs" id="specs"></div>
-<div id="alerts" style="margin-top:10px"></div>
-
-<section class="sum" aria-label="Summary">
-  <div class="tile" id="tCpu"><div class="t-h"><span>Processor</span><i class="pill" id="pCpu">Idle</i></div>
-    <div class="t-n"><b id="nCpu">&mdash;</b><u>%</u></div><div class="t-s" id="sCpu">&nbsp;</div>
-    <svg class="sp" viewBox="0 0 120 34" preserveAspectRatio="none"><path class="a" id="aCpu"/><path class="l" id="lCpu"/></svg></div>
-  <div class="tile" id="tGpu"><div class="t-h"><span>Graphics</span><i class="pill" id="pGpu">Idle</i></div>
-    <div class="t-n"><b id="nGpu">&mdash;</b><u>%</u></div><div class="t-s" id="sGpu">&nbsp;</div>
-    <svg class="sp" viewBox="0 0 120 34" preserveAspectRatio="none"><path class="a" id="aGpu"/><path class="l" id="lGpu"/></svg></div>
-  <div class="tile" id="tRam"><div class="t-h"><span>Memory</span><i class="pill" id="pRam">Plenty free</i></div>
-    <div class="t-n"><b id="nRam">&mdash;</b><u>%</u></div><div class="t-s" id="sRam">&nbsp;</div>
-    <svg class="sp" viewBox="0 0 120 34" preserveAspectRatio="none"><path class="a" id="aRam"/><path class="l" id="lRam"/></svg></div>
-  <div class="tile" id="tVram"><div class="t-h"><span>Video memory</span><i class="pill" id="pVram">Plenty free</i></div>
-    <div class="t-n"><b id="nVram">&mdash;</b><u>%</u></div><div class="t-s" id="sVram">&nbsp;</div>
-    <svg class="sp" viewBox="0 0 120 34" preserveAspectRatio="none"><path class="a" id="aVram"/><path class="l" id="lVram"/></svg></div>
-</section>
-
-<div class="cols">
-  <section class="card wide" id="gpuCard">
-    <div class="hd"><h2 id="gpuName">Graphics card</h2><small id="gpuSub"></small></div>
-    <div class="kv"><span>Load</span><b id="gLoad">&mdash;</b></div><div class="bar" id="bLoad"><i></i></div>
-    <div class="stats">
-      <div class="stat"><small>Power</small><b id="gPow">&mdash;</b><small id="gPowS">&nbsp;</small></div>
-      <div class="stat"><small>Core clock</small><b id="gClk">&mdash;</b><small id="gClkS">&nbsp;</small></div>
-      <div class="stat"><small>Temperature</small><b id="gTmp">&mdash;</b><small id="gTmpS">&nbsp;</small></div>
-    </div>
-    <div class="kv"><span>Power vs limit</span><b id="gPowPct">&mdash;</b></div><div class="bar" id="bPow"><i></i></div>
-    <div class="kv"><span>Video memory</span><b id="gVram">&mdash;</b></div><div class="bar" id="bVram"><i></i></div>
-    <div class="kv"><span>Fan speed</span><b id="gFan">&mdash;</b></div>
-    <div class="kv"><span>Memory clock</span><b id="gMclk">&mdash;</b></div>
-    <div class="note" id="gpuNote" hidden></div>
-  </section>
-
-  <section class="card" id="cpuCard">
-    <div class="hd"><h2 id="cpuName">Processor</h2><small id="cpuSub"></small></div>
-    <div class="kv"><span>Load</span><b id="cLoad">&mdash;</b></div><div class="bar" id="bCpu"><i></i></div>
-    <div class="kv"><span>Temperature</span><b id="cTmp">&mdash;</b></div>
-    <div class="kv"><span>Package power</span><b id="cPow">&mdash;</b></div>
-    <div class="note" id="cpuNote" hidden>Temperature and power need LibreHardwareMonitor. Run it as administrator and turn on Options &gt; Remote Web Server.</div>
-    <div class="cores" id="cores"></div>
-  </section>
-
-  <section class="card">
-    <div class="hd"><h2>Memory and drives</h2><small id="ramT"></small></div>
-    <div class="kv"><span>Memory in use</span><b id="mPct">&mdash;</b></div><div class="bar" id="bRam"><i></i></div>
-    <div id="disks"></div>
-  </section>
-
-  <section class="card">
-    <div class="hd"><h2>Network</h2><small>right now</small></div>
-    <div class="net"><div class="stat"><small>Download</small><b id="nDown">&mdash;</b><small>MB/s</small></div>
-      <div class="stat"><small>Upload</small><b id="nUp">&mdash;</b><small>MB/s</small></div></div>
-  </section>
-
-  <section class="card">
-    <div class="hd"><h2>Local AI (Ollama)</h2><small id="aiState"></small></div>
-    <div id="ai"></div>
-  </section>
-
-  <section class="card">
-    <div class="hd"><h2>Biggest memory users</h2><small id="killHint"></small></div>
-    <div id="top"></div>
-  </section>
-
-  <section class="card">
-    <div class="hd"><h2>Remote control</h2><small id="lockState">locked</small></div>
-    <div id="locked"><div class="pin"><input id="pin" type="password" inputmode="numeric" placeholder="Control PIN" autocomplete="off" aria-label="Control PIN">
-      <button class="primary" data-act="unlock">Unlock</button></div>
-      <div class="note">The PIN is on the PC: tray icon, then Connect phone / PIN.</div></div>
-    <div id="unlocked" hidden><div class="btns">
-      <button data-act="power" data-arg="lock">Lock</button>
-      <button data-act="power" data-arg="sleep">Sleep</button>
-      <button data-act="power" data-arg="restart" class="danger">Restart</button>
-      <button data-act="power" data-arg="shutdown" class="danger">Shut down</button>
-      <button data-act="power" data-arg="cancel">Cancel shutdown</button></div>
-      <div class="note">Restart and shut down wait 10 seconds. A sleeping PC can't be woken from here.</div></div>
-  </section>
-</div>
-</div>
-<div id="toast" role="status"></div>
-<dialog id="dlg"><h3 id="dT"></h3><p id="dM"></p><div class="r"><button id="dNo">Cancel</button><button id="dOk" class="danger">Confirm</button></div></dialog>
-
-<script>
-const $ = id => document.getElementById(id);
-const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-const DASH = '—';
-const lvl = (v, w, c) => v >= c ? 'ok-crit' : v >= w ? 'ok-warn' : 'ok';
-const COL = {ok:'var(--ok)', warn:'var(--warn)', crit:'var(--crit)'};
-const level = (v, w, c) => v >= c ? 'crit' : v >= w ? 'warn' : 'ok';
-const loadWord = v => v < 8 ? 'Idle' : v < 35 ? 'Light' : v < 70 ? 'Busy' : 'Heavy';
-const memWord = v => v < 60 ? 'Plenty free' : v < 85 ? 'Filling up' : 'Nearly full';
-const tempWord = (t, w, c) => t >= c ? 'Too hot' : t >= w ? 'Hot' : t >= 60 ? 'Warm' : 'Cool';
-const fmtUp = s => { const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
-  return 'On for '+(d?d+'d ':'')+h+'h '+m+'m'; };
-let busy = false, unlocked = false, lastCrit = false, tt, lastBuild = '', gpuLoad = 0;
-
-/* animated numbers */
-const cur = {};
-function num(id, to, d){
-  const el = $(id); d = d || 0;
-  if(to == null || isNaN(to)){ el.textContent = DASH; cur[id] = null; return; }
-  const from = cur[id]; cur[id] = to;
-  if(reduce || from == null || from === to){ el.textContent = to.toFixed(d); return; }
-  const t0 = performance.now(), dur = 500;
-  const step = t => { const k = Math.max(0, Math.min(1, (t-t0)/dur)), e = 1-Math.pow(1-k,3);
-    el.textContent = (from+(to-from)*e).toFixed(d); if(k < 1 && cur[id] === to) requestAnimationFrame(step); };
-  requestAnimationFrame(step);
-}
-const txt = (id, s) => { const e = $(id); if(e.textContent !== s) e.textContent = s; };
-function bar(id, v, lv){ const b = $(id); b.style.setProperty('--c', COL[lv || 'ok']); b.firstElementChild.style.width = Math.max(0, Math.min(100, v||0)) + '%'; }
-function tint(id, lv){ $(id).style.setProperty('--c', COL[lv]); }
-
-/* sparklines */
-const hist = {Cpu:[], Gpu:[], Ram:[], Vram:[]};
-function spark(k, v){
-  const h = hist[k]; if(v != null) h.push(v); if(h.length > 60) h.shift();
-  if(h.length < 2) return;
-  const n = h.length, pts = h.map((y,i) => [i/(59)*120 + (60-n)/59*120, 32 - Math.max(0,Math.min(100,y))/100*30]);
-  const line = 'M' + pts.map(p => p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' L');
-  $('l'+k).setAttribute('d', line);
-  $('a'+k).setAttribute('d', line + ' L'+pts[n-1][0].toFixed(1)+' 34 L'+pts[0][0].toFixed(1)+' 34 Z');
-}
-
-/* toast + dialog */
-function toast(m){ const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('show'), 4000); }
-function ask(title, msg, ok, danger){
-  return new Promise(res => { const d = $('dlg'); $('dT').textContent = title; $('dM').textContent = msg;
-    const b = $('dOk'); b.textContent = ok || 'Confirm'; b.className = danger === false ? 'primary' : 'danger';
-    busy = true; if(!d.open) d.showModal();
-    const done = v => { busy = false; if(d.open) d.close(); res(v); };
-    b.onclick = () => done(true); $('dNo').onclick = () => done(false); d.oncancel = () => done(false); });
-}
-async function post(path, body){
-  try{ const r = await fetch(path,{method:'POST',headers:{'X-PCM':'1','Content-Type':'application/json'},body:JSON.stringify(body||{})});
-    return await r.json(); }catch(e){ return {ok:false,msg:'Request failed'}; }
-}
-
-/* banner */
-function renderBanner(b){
-  const key = JSON.stringify(b); if(key === lastBuild) return; lastBuild = key;
-  const g = b.gpu || {};
-  document.documentElement.dataset.brand = g.brand || 'generic';
-  const t = $('bnTitle'); t.textContent = g.model || 'Unknown GPU';
-  t.className = t.textContent.length > 19 ? 'xlong' : t.textContent.length > 12 ? 'long' : '';
-  txt('bnKick', [g.vendor, g.family].filter(Boolean).join(' ') || 'Graphics');
-  const a = $('bnArch'); a.hidden = !g.arch; a.textContent = g.arch || '';
-  const tg = $('bnTag'); tg.hidden = !g.tag; tg.textContent = g.tag || '';
-  txt('bnSub', [b.vram_gb ? b.vram_gb + ' GB video memory' : '', b.host].filter(Boolean).join('   ·   '));
-  const chips = [['Processor', b.cpu ? b.cpu + (b.cores ? ' ('+b.cores+' cores, '+b.threads+' threads)' : '') : ''],
-    ['Memory', b.ram_gb ? b.ram_gb + ' GB' + (b.ram_type ? ' ' + b.ram_type : '') : ''],
-    ['Motherboard', b.board], ['System', b.os]].filter(c => c[1]);
-  $('specs').innerHTML = chips.map(c => '<div class="chip"><small>'+c[0]+'</small><b>'+esc(c[1])+'</b></div>').join('');
-  txt('gpuName', g.raw ? g.raw.replace(/\((R|TM)\)/gi,'') : 'Graphics card');
-  txt('cpuName', b.cpu || 'Processor');
-}
-
-/* moving grid: speed follows GPU load */
-let gridY = 0, spd = 12, last = performance.now();
-(function loop(t){
-  const dt = Math.min(0.1, (t - last)/1000); last = t;
-  const target = reduce ? 0 : 10 + gpuLoad*0.9; spd += (target - spd)*Math.min(1, dt*2);
-  gridY = (gridY + spd*dt) % 54; $('grid').style.backgroundPosition = '0 '+gridY.toFixed(1)+'px';
-  requestAnimationFrame(loop);
-})(performance.now());
-
-function setLock(left){
-  const u = left > 0; unlocked = u;
-  $('locked').hidden = u; $('unlocked').hidden = !u;
-  txt('lockState', u ? 'unlocked, '+Math.ceil(left/60)+' min left' : 'locked');
-  txt('killHint', u ? 'tap ✕ to end an app' : '');
-}
-function renderAI(a){
-  txt('aiState', a.up ? 'running' : 'not running');
-  if(!a.up){ $('ai').innerHTML = '<div class="note" style="margin:0 0 10px">Ollama runs AI models on your graphics card.</div><button class="primary" data-act="ai" data-arg="start">Start Ollama</button>'; return; }
-  const loaded = {}; (a.loaded||[]).forEach(m => loaded[m.name] = m.vram);
-  let h = (a.installed||[]).length ? '' : '<div class="note" style="margin:0">No models yet. Install one with: ollama pull &lt;model&gt;</div>';
-  (a.installed||[]).forEach(n => { const on = n in loaded;
-    h += '<div class="ai-row"><span>'+esc(n)+(on ? ' <small>using '+loaded[n].toFixed(1)+' GB</small>' : '')+'</span><span class="b">'
-      + '<button data-act="ai" data-arg="'+(on?'unload':'load')+'" data-model="'+esc(n)+'">'+(on?'Unload':'Load')+'</button>'
-      + '<button data-act="ai" data-arg="bench" data-model="'+esc(n)+'">Speed test</button></span></div>'; });
-  if(a.last && a.last.tps) h += '<div class="note">Last test: '+esc(a.last.model)+', '+a.last.tps+' tokens per second ('+Math.round(Date.now()/1000-a.last.t)+'s ago)</div>';
-  h += '<div style="margin-top:10px"><button class="danger" data-act="ai" data-arg="stop">Stop Ollama</button></div>';
-  $('ai').innerHTML = h;
-}
-
-async function tick(){
-  if(busy) return;
-  try{
-    const s = await (await fetch('/stats')).json();
-    $('live').className = 'live'; txt('live', 'Live');
-    txt('host', s.host); txt('up', fmtUp(s.uptime));
-    if(s.build) renderBanner(s.build);
-    const B = s.build || {};
-
-    /* CPU */
-    const cl = level(s.cpu, 70, 90);
-    num('nCpu', s.cpu); txt('pCpu', loadWord(s.cpu)); tint('tCpu', cl); spark('Cpu', s.cpu);
-    txt('sCpu', [s.cpu_temp != null ? s.cpu_temp.toFixed(0)+' °C' : '', s.cpu_power != null ? s.cpu_power.toFixed(0)+' W' : ''].filter(Boolean).join('  ·  ') || ' ');
-    txt('cLoad', s.cpu.toFixed(0)+'%'); bar('bCpu', s.cpu, cl);
-    txt('cTmp', s.cpu_temp != null ? s.cpu_temp.toFixed(0)+' °C' + ' · ' + tempWord(s.cpu_temp, 85, 92) : 'not available');
-    txt('cPow', s.cpu_power != null ? s.cpu_power.toFixed(0)+' W' : 'not available');
-    $('cpuNote').hidden = s.cpu_temp != null;
-    txt('cpuSub', B.cores ? B.cores+' cores, '+B.threads+' threads' : '');
-    $('cores').innerHTML = s.cores.map((c,i) => '<div class="core"><small><span>Core '+i+'</span><span>'+c.toFixed(0)+'%</span></small><div class="bar" style="--c:'+COL[level(c,70,90)]+'"><i style="width:'+c+'%"></i></div></div>').join('');
-
-    /* GPU */
-    const g = s.gpu;
-    if(g){
-      const gl = level(g.load||0, 70, 95);
-      gpuLoad = g.load || 0;
-      num('nGpu', g.load); txt('pGpu', g.load != null ? loadWord(g.load) : DASH); tint('tGpu', gl); spark('Gpu', g.load);
-      txt('sGpu', [g.power != null ? g.power.toFixed(0)+' W' : '', g.clock != null ? g.clock+' MHz' : ''].filter(Boolean).join('  ·  ') || ' ');
-      txt('gLoad', g.load != null ? g.load+'%' : DASH); bar('bLoad', g.load, gl);
-      txt('gPow', g.power != null ? g.power.toFixed(0)+' W' : DASH);
-      txt('gPowS', (g.power_limit ? 'limit '+g.power_limit.toFixed(0)+' W' : 'limit unknown')+'  ·  peak '+(g.peak_power||0).toFixed(0)+' W');
-      const pp = g.power != null && g.power_limit ? g.power/g.power_limit*100 : null;
-      txt('gPowPct', pp != null ? pp.toFixed(0)+'% of limit' : DASH); bar('bPow', pp, level(pp||0, 90, 98));
-      txt('gClk', g.clock != null ? g.clock+' MHz' : DASH); txt('gClkS', g.clock_max ? 'max '+g.clock_max+' MHz' : ' ');
-      txt('gTmp', g.temp != null ? g.temp+' °C' : DASH);
-      txt('gTmpS', g.temp != null ? tempWord(g.temp, 80, 88)+'  ·  peak '+g.peak_temp+' °C' : ' ');
-      const vp = g.vram_total ? g.vram_used/g.vram_total*100 : null, vgb = B.vram_gb || (g.vram_total ? Math.round(g.vram_total) : 0);
-      txt('gVram', vp != null ? g.vram_used.toFixed(1)+' of '+vgb+' GB' : DASH); bar('bVram', vp, level(vp||0, 85, 95));
-      num('nVram', vp); txt('pVram', vp != null ? memWord(vp) : DASH); tint('tVram', level(vp||0, 85, 95)); spark('Vram', vp);
-      txt('sVram', vp != null ? g.vram_used.toFixed(1)+' of '+vgb+' GB' : ' ');
-      txt('gFan', g.fan != null ? g.fan+'%' : DASH); txt('gMclk', g.mem_clock != null ? g.mem_clock+' MHz' : DASH);
-      txt('gpuSub', g.source === 'lhm' ? 'via LibreHardwareMonitor' : '');
-      $('gpuNote').hidden = true;
-    } else {
-      gpuLoad = 0; ['nGpu','nVram'].forEach(i => num(i, null)); txt('pGpu', DASH); txt('pVram', DASH);
-      const n = $('gpuNote'); n.hidden = false;
-      n.textContent = 'No live graphics data yet. NVIDIA cards need the nvidia-ml-py package. AMD and Intel cards need LibreHardwareMonitor running with its Remote Web Server on.';
-    }
-
-    /* memory + drives */
-    const rt = B.ram_gb || Math.round(s.ram_total), rl = level(s.ram, 90, 97);
-    num('nRam', s.ram); txt('pRam', memWord(s.ram)); tint('tRam', rl); spark('Ram', s.ram);
-    txt('sRam', s.ram_used.toFixed(1)+' of '+rt+' GB');
-    txt('mPct', s.ram.toFixed(0)+'%  ·  '+s.ram_used.toFixed(1)+' of '+rt+' GB'); bar('bRam', s.ram, rl);
-    $('disks').innerHTML = s.disks.map(d => '<div class="kv"><span>'+esc(d.mount)+'</span><b>'+d.used.toFixed(0)+' of '+d.total.toFixed(0)+' GB</b></div><div class="bar" style="--c:'+COL[level(d.pct,85,95)]+'"><i style="width:'+d.pct+'%"></i></div>').join('');
-
-    /* network */
-    num('nDown', s.down, 2); num('nUp', s.up, 2);
-
-    renderAI(s.ai);
-    $('top').innerHTML = s.top.map(p => '<div class="kv"><span>'+esc(p.name)+' <small>#'+p.pid+'</small></span><span><b>'+p.mem+'%</b>'
-      + '<button class="x" data-act="kill" data-pid="'+p.pid+'" data-name="'+esc(p.name)+'" aria-label="End '+esc(p.name)+'">✕</button></span></div>').join('');
-    setLock(s.unlock_left);
-
-    $('alerts').innerHTML = s.alerts.map(a => '<div class="alert '+a.level+'">⚠ '+esc(a.msg)+'</div>').join('');
-    const crit = s.alerts.some(a => a.level === 'crit');
-    document.title = s.alerts.length ? '⚠ PC Monitor' : 'PC Monitor';
-    if(crit && !lastCrit && navigator.vibrate) navigator.vibrate([300,150,300,150,300]);
-    lastCrit = crit;
-  }catch(e){ $('live').className = 'live off'; txt('live', 'Offline'); }
-}
-
-document.addEventListener('click', async e => {
-  const b = e.target.closest('[data-act]'); if(!b) return;
-  const act = b.dataset.act, arg = b.dataset.arg;
-  if(act === 'unlock'){ const r = await post('/unlock', {pin: $('pin').value}); $('pin').value = ''; toast(r.msg); return tick(); }
-  if(act === 'power'){
-    if(['restart','shutdown','sleep'].includes(arg) && !(await ask(arg[0].toUpperCase()+arg.slice(1)+' the PC?', 'This runs on your PC right away.', arg[0].toUpperCase()+arg.slice(1)))) return;
-    const r = await post('/power', {action: arg}); toast(r.msg); return tick(); }
-  if(act === 'kill'){
-    if(!unlocked) return toast('Unlock remote control first (PIN) to end apps');
-    if(!(await ask('End '+b.dataset.name+'?', 'Unsaved work in it will be lost.', 'End app'))) return;
-    const r = await post('/kill', {pid: +b.dataset.pid, name: b.dataset.name}); toast(r.msg); return tick(); }
-  if(act === 'ai'){
-    if(arg === 'stop' && !(await ask('Stop Ollama?', 'All loaded models will be unloaded.', 'Stop Ollama'))) return;
-    busy = true; b.disabled = true; toast(arg === 'bench' ? 'Testing speed, this can take a minute...' : 'Working...');
-    const r = await post('/ai/'+arg, {model: b.dataset.model}); busy = false; toast(r.msg); return tick(); }
-});
-$('pin').addEventListener('keydown', e => { if(e.key === 'Enter') document.querySelector('[data-act=unlock]').click(); });
-tick(); setInterval(tick, 2000);
-</script></body></html>
-"""
-
-MANIFEST = {"name": "PC Monitor", "short_name": "PC Monitor", "start_url": "/", "display": "standalone",
-            "background_color": "#0a0914", "theme_color": "#0a0914",
-            "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]}
-ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0f1115"/>'
-            '<circle cx="32" cy="32" r="24" fill="#4ade80"/><rect x="18" y="36" width="6" height="12" fill="#0f1115"/>'
-            '<rect x="29" y="26" width="6" height="22" fill="#0f1115"/><rect x="40" y="16" width="6" height="32" fill="#0f1115"/></svg>')
-
-
-def local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
-
-
-def tailscale_ip():
-    try:
-        net = ipaddress.ip_network("100.64.0.0/10")
-        for addrs in psutil.net_if_addrs().values():
-            for a in addrs:
-                if a.family == socket.AF_INET and ipaddress.ip_address(a.address) in net:
-                    return a.address
-    except Exception:
-        pass
-    return None
-
-
-def phone_url(ip=None):
-    return f"http://{ip or local_ip()}:{PORT}/?key={CFG['key']}"
-
-
-def qr_svg(url):
-    try:
-        import qrcode
-        import qrcode.image.svg
-        buf = io.BytesIO()
-        qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage).save(buf)
-        svg = buf.getvalue().decode()
-        return svg[svg.index("<svg"):]
-    except Exception:
-        return "<p style='color:#333'>QR library missing. Type the address below instead.</p>"
-
-
-def connect_page():
-    def block(title, url):
-        return (f"<h3>{title}</h3><div style='background:#fff;display:inline-block;padding:12px;border-radius:12px'>"
-                f"<div class='qr'>{qr_svg(url)}</div></div><p class='mut' style='word-break:break-all'>{url}</p>")
-    ts = tailscale_ip()
-    away = block("Away from home (Tailscale)", phone_url(ts)) if ts else (
-        "<h3>Away from home</h3><p class='mut'>Install Tailscale on this PC and your phone, sign in to the same account, "
-        "then reopen this page. A second QR code will appear here.</p>")
-    return f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect phone</title><style>
-body{{font-family:system-ui;background:#0a0914;color:#eee;text-align:center;padding:24px}}
-.qr{{width:240px;height:240px}} .qr svg{{width:100%;height:100%}} .mut{{color:#9aa0aa}}
-.card{{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);border-radius:14px;padding:16px;max-width:520px;margin:14px auto}}
-input,button{{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #3a3f4b;background:#2a2e38;color:#eee}}
-.pin{{font-size:34px;letter-spacing:6px;font-weight:700}}</style>
-<h2>Connect your phone</h2>
-<div class="card">{block("On your Wi-Fi", phone_url())}<p class="mut">Scan once per phone. Then Chrome menu > Add to Home screen.</p></div>
-<div class="card">{away}</div>
-<div class="card"><h3>Control PIN</h3><div class="pin">{CFG['pin']}</div>
-<p class="mut">Type this on your phone to unlock lock/sleep/restart/shutdown and ending processes.</p>
-<input id="np" inputmode="numeric" placeholder="New PIN (4-12 digits)"> <button onclick="setpin()">Change</button>
-<p id="m" class="mut"></p></div>
-<script>async function setpin(){{const r=await fetch('/setpin',{{method:'POST',headers:{{'X-PCM':'1','Content-Type':'application/json'}},
-body:JSON.stringify({{pin:document.getElementById('np').value}})}});const j=await r.json();document.getElementById('m').textContent=j.msg;if(j.ok)setTimeout(()=>location.reload(),800);}}</script>""".encode()
-
-
-class Handler(BaseHTTPRequestHandler):
-    def _local(self):
-        return self.client_address[0] in ("127.0.0.1", "::1")
-
-    def _cookie(self, name):
-        c = SimpleCookie(self.headers.get("Cookie", ""))
-        return c[name].value if name in c else None
-
-    def _authed(self):
-        if self._local():
-            return True
-        k = self._cookie("pcm")
-        return bool(k) and secrets.compare_digest(k.encode(), CFG["key"].encode())
-
-    def _unlock_left(self):
-        tok = self._cookie("pcu")
-        return max(0, int(UNLOCK.get(tok, 0) - time.time())) if tok else 0
-
-    def _send(self, body, ctype="text/html; charset=utf-8", code=200, headers=None):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _json(self, obj, code=200, headers=None):
-        self._send(json.dumps(obj).encode(), "application/json", code, headers)
-
-    def do_GET(self):
-        u = urllib.parse.urlparse(self.path)
-        q = urllib.parse.parse_qs(u.query)
-        if u.path == "/manifest.json":
-            return self._send(json.dumps(MANIFEST).encode(), "application/manifest+json")
-        if u.path == "/icon.svg":
-            return self._send(ICON_SVG.encode(), "image/svg+xml")
-        if "key" in q and secrets.compare_digest(q["key"][0].encode(), CFG["key"].encode()):
-            return self._send(b"", code=302, headers={
-                "Location": "/",
-                "Set-Cookie": f"pcm={CFG['key']}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax"})
-        if not self._authed():
-            return self._send(b"<h3>Not paired.</h3><p>On the PC, right-click the PC Monitor tray icon and choose "
-                              b"'Connect phone / PIN', then scan the QR code.</p>", code=401)
-        if u.path == "/stats":
-            s = get_stats()
-            s["unlock_left"] = self._unlock_left()
-            return self._json(s)
-        if u.path == "/connect" and self._local():
-            return self._send(connect_page())
-        self._send(PAGE.encode())
-
-    def do_POST(self):
-        if not self._authed():
-            return self._json({"ok": False, "msg": "Not paired"}, 401)
-        if self.headers.get("X-PCM") != "1":
-            return self._json({"ok": False, "msg": "Bad request"}, 400)
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
-        except Exception:
-            return self._json({"ok": False, "msg": "Bad request"}, 400)
-        path = urllib.parse.urlparse(self.path).path
-        try:
-            if path == "/unlock":
-                res = check_pin(body.get("pin", ""))
-                if res is None:
-                    return self._json({"ok": False, "msg": "Too many wrong PINs. Wait a minute"}, 429)
-                if not res:
-                    return self._json({"ok": False, "msg": "Wrong PIN"}, 403)
-                now = time.time()
-                for t in [t for t, e in UNLOCK.items() if e < now]:
-                    del UNLOCK[t]
-                tok = secrets.token_urlsafe(16)
-                UNLOCK[tok] = now + UNLOCK_SECONDS
-                return self._json({"ok": True, "msg": "Unlocked"}, headers={
-                    "Set-Cookie": f"pcu={tok}; Max-Age={UNLOCK_SECONDS}; Path=/; HttpOnly; SameSite=Strict"})
-            if path == "/setpin":
-                pin = str(body.get("pin", ""))
-                if not self._local():
-                    return self._json({"ok": False, "msg": "Change the PIN from the PC"}, 403)
-                if not (pin.isdigit() and 4 <= len(pin) <= 12):
-                    return self._json({"ok": False, "msg": "PIN must be 4-12 digits"}, 400)
-                CFG["pin"] = pin
-                save_cfg()
-                UNLOCK.clear()
-                return self._json({"ok": True, "msg": "PIN changed"})
-            if path in ("/power", "/kill"):
-                if not self._unlock_left():
-                    return self._json({"ok": False, "msg": "Locked. Enter the control PIN first"}, 403)
-                if path == "/power":
-                    act = body.get("action")
-                    if act not in POWER:
-                        return self._json({"ok": False, "msg": "Unknown action"}, 400)
-                    subprocess.Popen(POWER[act], creationflags=NOWIN)
-                    return self._json({"ok": True, "msg": {"cancel": "Shutdown cancelled"}.get(act, f"{act.capitalize()} sent")})
-                ok, msg = kill_process(int(body.get("pid", 0)), str(body.get("name", "")))
-                return self._json({"ok": ok, "msg": msg})
-            if path.startswith("/ai/"):
-                ok, msg = ai_action(path[4:], str(body.get("model", "")))
-                return self._json({"ok": ok, "msg": msg})
+            core.set_autostart(on)
+            self.main.toast("PC Monitor will start with Windows" if on else "PC Monitor won't start with Windows")
         except Exception as e:
-            return self._json({"ok": False, "msg": f"Error: {str(e)[:150]}"}, 500)
-        self._json({"ok": False, "msg": "Not found"}, 404)
+            self.main.toast("Couldn't change that: {}".format(e))
+        self.sync()
 
-    def log_message(self, *a):
-        pass
+    def save(self, key, on):
+        core.CFG[key] = bool(on)
+        core.save_cfg()
 
+    def showEvent(self, e):
+        self.sync()
+        super().showEvent(e)
 
-
-
-# ---------------- Windows autostart + tray ----------------
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-
-
-def autostart_enabled():
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, APP)
-        return True
-    except Exception:
-        return False
+    def update_stats(self, s):
+        if not self.isVisible():
+            return
+        self.s_nv.setText("connected" if core.GPU else "not found")
+        self.s_lhm.setText("connected" if core._lhm["data"] else "not running")
+        self.s_ai.setText("running" if s["ai"].get("up") else "not running")
 
 
-def set_autostart(on):
-    import winreg
-    cmd = f'"{sys.executable}"' if getattr(sys, "frozen", False) else \
-        f'"{sys.executable}" "{os.path.abspath(__file__)}"'
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if on:
-            winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, cmd)
+# ---------------- window chrome ----------------
+class TitleBar(QFrame):
+    def __init__(self, win):
+        super().__init__()
+        self.setObjectName("titlebar")
+        self.setFixedHeight(38)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 0, 0, 0)
+        h.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(APP_ICON.pixmap(18, 18))
+        h.addWidget(ic)
+        h.addWidget(lab("PC MONITOR", "appname"))
+        h.addWidget(lab("v" + core.VERSION, "small"))
+        h.addStretch(1)
+        self.live = lab("● Live")
+        h.addWidget(self.live)
+        h.addSpacing(10)
+        self.set_live(True)
+        pw = self._b(GLYPH["power"], "Power")
+        self.menu = QMenu(pw)
+        for text, act in (("Lock", "lock"), ("Sleep", "sleep"), ("Restart", "restart"), ("Shut down", "shutdown"),
+                          (None, None), ("Cancel shutdown", "cancel")):
+            if text is None:
+                self.menu.addSeparator()
+            else:
+                self.menu.addAction(text).triggered.connect(lambda _=False, a=act: win.do_power(a))
+        pw.setMenu(self.menu)
+        self._b(GLYPH["min"], "Minimize", win.showMinimized)
+        self.mx = self._b(GLYPH["max"], "Maximize", win.toggle_max)
+        self._b(GLYPH["close"], "Close", win.close).setObjectName("tbclose")
+
+    def _b(self, glyph, tip, cb=None):
+        b = QPushButton(glyph)
+        b.setObjectName("tb")
+        b.setToolTip(tip)
+        b.setFocusPolicy(Qt.NoFocus)
+        if cb:
+            b.clicked.connect(cb)
+        self.layout().addWidget(b)
+        return b
+
+    def set_live(self, ok):
+        self.live.setText("● Live" if ok else "● Offline")
+        self.live.setStyleSheet("color:{};font-weight:600;font-size:9pt;".format(BASE["ok"] if ok else BASE["crit"]))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and not self.window().isMaximized():
+            self.window().windowHandle().startSystemMove()
+
+    def mouseDoubleClickEvent(self, e):
+        self.window().toggle_max()
+
+
+class Toast(QLabel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.hide()
+        self.t = QTimer(self)
+        self.t.setSingleShot(True)
+        self.t.timeout.connect(self.hide)
+
+    def show_msg(self, text):
+        self.setText(text)
+        self.adjustSize()
+        self.place()
+        self.show()
+        self.raise_()
+        self.t.start(4000)
+
+    def place(self):
+        p = self.parentWidget()
+        self.move((p.width() - self.width()) // 2, p.height() - self.height() - 26)
+
+
+class Bridge(QObject):
+    """Carries results from background threads back to the window thread."""
+    stats = Signal(object)
+    done = Signal(object, object)
+
+
+NAV = [("Home", "Home", HomePage), ("Graphics", "Graphics", GraphicsPage), ("Processor", "Processor", ProcessorPage),
+       ("Memory", "Memory and drives", MemoryPage), ("Apps", "Apps", AppsPage), ("AI", "Local AI", AIPage),
+       ("Phone", "Phone and PIN", PhonePage), ("Settings", "Settings", SettingsPage)]
+
+
+class Main(QWidget):
+    EDGE = 6
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("frame")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.setWindowTitle("PC Monitor")
+        self.setWindowIcon(APP_ICON)
+        self.setMouseTracking(True)
+        self.resize(1240, 820)
+        self.setMinimumSize(1020, 660)
+        self.tray, self.quitting, self.told_tray, self.notified = None, False, False, {}
+        self.polling = False
+        self.bridge = Bridge()
+        self.bridge.stats.connect(self.on_stats)
+        self.bridge.done.connect(lambda cb, res: cb(res))
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(self.EDGE, self.EDGE, self.EDGE, self.EDGE)
+        self.outer = outer
+        self.root = QFrame()
+        self.root.setObjectName("root")
+        outer.addWidget(self.root)
+        rl = QVBoxLayout(self.root)
+        rl.setContentsMargins(1, 1, 1, 1)
+        rl.setSpacing(0)
+        self.tb = TitleBar(self)
+        rl.addWidget(self.tb)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        rl.addLayout(body, 1)
+
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(210)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(0, 16, 0, 14)
+        sv.setSpacing(2)
+        self.stack = QStackedWidget()
+        body.addWidget(side)
+        body.addWidget(self.stack, 1)
+        self.group = QButtonGroup(self)
+        self.pages, self.navb = {}, {}
+        for key, text, cls in NAV:
+            if key == "Phone":
+                sv.addStretch(1)
+            b = QPushButton(text)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.go(k))
+            self.group.addButton(b)
+            sv.addWidget(b)
+            page = cls(self)
+            self.stack.addWidget(page)
+            self.pages[key], self.navb[key] = page, b
+        sv.addSpacing(10)
+        self.side_note = lab("", "small", wrap=True)
+        self.side_note.setContentsMargins(18, 0, 12, 0)
+        sv.addWidget(self.side_note)
+        self.go("Home")
+
+        self.toast_w = Toast(self.root)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(2000)
+        QTimer.singleShot(50, self.poll)
+
+    # -- navigation / window --
+    def go(self, key):
+        self.navb[key].setChecked(True)
+        self.stack.setCurrentWidget(self.pages[key])
+
+    def bring_front(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def toggle_max(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.Type.WindowStateChange:
+            m = 0 if self.isMaximized() else self.EDGE
+            self.outer.setContentsMargins(m, m, m, m)
+            self.tb.mx.setText(GLYPH["restore"] if self.isMaximized() else GLYPH["max"])
+            self.tb.mx.setToolTip("Restore" if self.isMaximized() else "Maximize")
+        super().changeEvent(e)
+
+    def resizeEvent(self, e):
+        if self.toast_w.isVisible():
+            self.toast_w.place()
+        super().resizeEvent(e)
+
+    def _edges(self, pos):
+        if self.isMaximized():
+            return None
+        m, x, y, w, h = self.EDGE + 2, pos.x(), pos.y(), self.width(), self.height()
+        found = [e for e, hit in ((Qt.LeftEdge, x < m), (Qt.RightEdge, x > w - m),
+                                  (Qt.TopEdge, y < m), (Qt.BottomEdge, y > h - m)) if hit]
+        if not found:
+            return None
+        edges = found[0]
+        for e in found[1:]:
+            edges = edges | e
+        return edges, found
+
+    def mouseMoveEvent(self, e):
+        r = self._edges(e.position().toPoint())
+        if not r:
+            self.unsetCursor()
+            return
+        f = r[1]
+        horiz = Qt.LeftEdge in f or Qt.RightEdge in f
+        vert = Qt.TopEdge in f or Qt.BottomEdge in f
+        if horiz and vert:
+            diag = (Qt.LeftEdge in f) == (Qt.TopEdge in f)
+            self.setCursor(Qt.SizeFDiagCursor if diag else Qt.SizeBDiagCursor)
         else:
+            self.setCursor(Qt.SizeHorCursor if horiz else Qt.SizeVerCursor)
+
+    def mousePressEvent(self, e):
+        r = self._edges(e.position().toPoint())
+        if r and e.button() == Qt.LeftButton:
+            self.windowHandle().startSystemResize(r[0])
+
+    def closeEvent(self, e):
+        if not self.quitting and core.CFG.get("close_to_tray") and self.tray:
+            e.ignore()
+            self.hide()
+            if not self.told_tray:
+                self.told_tray = True
+                self.tray.showMessage("PC Monitor is still running",
+                                      "It's in the tray so your phone stays connected. Right-click the icon to quit.",
+                                      QSystemTrayIcon.MessageIcon.Information, 4000)
+            return
+        e.accept()
+        self.quit()
+
+    def quit(self):
+        self.quitting = True
+        if self.tray:
+            self.tray.hide()
+        QApplication.quit()
+
+    # -- helpers for pages --
+    def toast(self, text):
+        self.toast_w.show_msg(str(text))
+
+    def confirm(self, title, text, ok):
+        m = QMessageBox(self)
+        m.setWindowTitle(title)
+        m.setText("<b>{}</b>".format(title))
+        m.setInformativeText(text)
+        yes = m.addButton(ok, QMessageBox.ButtonRole.AcceptRole)
+        yes.setProperty("kind", "danger")
+        m.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        m.exec()
+        return m.clickedButton() is yes
+
+    def run(self, fn, cb):
+        def work():
             try:
-                winreg.DeleteValue(k, APP)
-            except FileNotFoundError:
-                pass
+                res = fn()
+            except Exception as ex:
+                res = (False, "Error: {}".format(str(ex)[:150]))
+            self.bridge.done.emit(cb, res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_power(self, act):
+        if act in ("sleep", "restart", "shutdown"):
+            word = {"sleep": "Sleep", "restart": "Restart", "shutdown": "Shut down"}[act]
+            note = "Your PC will go to sleep now." if act == "sleep" else "This happens in 10 seconds. Use Cancel shutdown to stop it."
+            if not self.confirm(word + " the PC?", note, word):
+                return
+        self.toast(core.power(act)[1])
+
+    # -- live data --
+    def poll(self):
+        if self.polling:
+            return
+        self.polling = True
+
+        def work():
+            try:
+                s = core.get_stats()
+            except Exception:
+                s = None
+            self.polling = False
+            self.bridge.stats.emit(s)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_stats(self, s):
+        self.tb.set_live(s is not None)
+        if s is None:
+            return
+        b = s["build"]
+        brand = b["gpu"].get("brand", "generic") if b.get("ready") else P["brand"]
+        if brand != P["brand"]:
+            P.update(BRANDS.get(brand, BRANDS["generic"]))
+            P["brand"] = brand
+            QApplication.instance().setStyleSheet(qss())
+        for page in self.pages.values():
+            try:
+                page.update_stats(s)
+            except Exception as ex:
+                core.log("page update failed: {}".format(ex))
+        self.side_note.setText(("Phone server on port {}".format(core.PORT) if core.SERVER["up"] else "Phone access off")
+                               + "\n" + s["host"])
+        g = s["gpu"]
+        if self.tray:
+            self.tray.setToolTip("PC Monitor\nCPU {:.0f}%{}\nRAM {:.0f}%".format(
+                s["cpu"], "\nGPU {}%".format(g["load"]) if g and g["load"] is not None else "", s["ram"]))
+            if core.CFG.get("notify"):
+                now = time.time()
+                for a in s["alerts"]:
+                    k = re.sub(r"[\d.]+", "", a["msg"])
+                    if a["level"] == "crit" and now - self.notified.get(k, 0) > 120 and not self.isActiveWindow():
+                        self.notified[k] = now
+                        self.tray.showMessage("PC Monitor alert", a["msg"], QSystemTrayIcon.MessageIcon.Warning, 6000)
 
 
-def run_tray():
-    import pystray
-    from PIL import Image, ImageDraw
-    img = Image.new("RGB", (64, 64), (15, 17, 21))
-    d = ImageDraw.Draw(img)
-    d.ellipse((6, 6, 58, 58), fill=(74, 222, 128))
-    d.rectangle((18, 36, 24, 48), fill=(15, 17, 21))
-    d.rectangle((29, 26, 35, 48), fill=(15, 17, 21))
-    d.rectangle((40, 16, 46, 48), fill=(15, 17, 21))
-
-    def open_dash(icon, item):
-        webbrowser.open(f"http://localhost:{PORT}/")
-
-    def open_connect(icon, item):
-        webbrowser.open(f"http://localhost:{PORT}/connect")
-
-    def toggle_auto(icon, item):
-        set_autostart(not autostart_enabled())
-
-    menu = pystray.Menu(
-        pystray.MenuItem("Open dashboard", open_dash, default=True),
-        pystray.MenuItem("Connect phone / PIN", open_connect),
-        pystray.MenuItem("Start with Windows", toggle_auto, checked=lambda item: autostart_enabled()),
-        pystray.MenuItem("Quit", lambda icon, item: icon.stop()),
-    )
-    pystray.Icon(APP, img, "PC Monitor", menu).run()
+# ---------------- startup ----------------
+def icon_pixmap(size):
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    k = size / 64.0
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#0f1115"))
+    p.drawRoundedRect(QRectF(0, 0, size, size), 14 * k, 14 * k)
+    p.setBrush(QColor("#4ade80"))
+    p.drawEllipse(QRectF(6 * k, 6 * k, 52 * k, 52 * k))
+    p.setBrush(QColor("#0f1115"))
+    for x, y in ((18, 36), (29, 26), (40, 16)):
+        p.drawRect(QRectF(x * k, y * k, 6 * k, (48 - y) * k))
+    p.end()
+    return pm
 
 
-class Server(ThreadingHTTPServer):
-    allow_reuse_address = False  # on Windows, True lets two programs share one port
-    daemon_threads = True
+def setup_fonts():
+    global TITLE_FONT, UI_FONT, ICON_FONT, GLYPH
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in {getattr(sys, "_MEIPASS", here), here, os.path.dirname(os.path.abspath(sys.argv[0]))}:
+        for f in glob.glob(os.path.join(d, "fonts", "*.ttf")) + glob.glob(os.path.join(d, "fonts", "*.otf")):
+            QFontDatabase.addApplicationFont(f)
+    fams = set(QFontDatabase.families())
+    TITLE_FONT = next((f for f in ("Orbitron", "Arial Black", "Impact", "Segoe UI Black") if f in fams), TITLE_FONT)
+    UI_FONT = "Segoe UI" if "Segoe UI" in fams else QApplication.font().family()
+    ICON_FONT = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in fams), None)
+    if ICON_FONT:
+        GLYPH = {"min": "", "max": "", "restore": "", "close": "", "power": ""}
 
 
 def main():
-    threading.Thread(target=_cpu_sampler, daemon=True).start()
-    threading.Thread(target=detect_build, daemon=True).start()
-    try:
-        server = Server(("0.0.0.0", PORT), Handler)
-    except OSError:
-        log(f"Port {PORT} is already in use (is PC Monitor already running?)")
-        return
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log(f"PC Monitor running. Phone link: {phone_url()}")
-    if CFG.get("first_run"):
-        webbrowser.open(f"http://localhost:{PORT}/connect")
-    try:
-        run_tray()
-    except ImportError:
-        log("Tray libraries missing (pip install pystray pillow). Running without tray. Ctrl+C to stop.")
-        while True:
-            time.sleep(3600)
+    global APP_ICON
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PCMonitor.App.1")  # own taskbar icon
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName("PC Monitor")
+    app.setQuitOnLastWindowClosed(False)
+
+    # only one copy: a second launch just brings the first window forward
+    name = "PCMonitor-single-instance"
+    sock = QLocalSocket()
+    sock.connectToServer(name)
+    if sock.waitForConnected(400):
+        sock.write(b"show")
+        sock.flush()
+        sock.waitForBytesWritten(400)
+        return 0
+    QLocalServer.removeServer(name)
+    inst = QLocalServer()
+    inst.listen(name)
+
+    setup_fonts()
+    APP_ICON = QIcon()
+    for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+        APP_ICON.addPixmap(icon_pixmap(sz))
+    app.setWindowIcon(APP_ICON)
+    app.setFont(QFont(UI_FONT, 10))
+    core.start()
+    app.setStyleSheet(qss())
+
+    win = Main()
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        tray = QSystemTrayIcon(APP_ICON)
+        menu = QMenu()
+        menu.addAction("Open PC Monitor").triggered.connect(win.bring_front)
+        menu.addAction("Phone and PIN").triggered.connect(lambda: (win.go("Phone"), win.bring_front()))
+        menu.addSeparator()
+        menu.addAction("Quit").triggered.connect(win.quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda r: win.bring_front() if r in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        tray.setToolTip("PC Monitor")
+        tray.show()
+        win.tray, win.tray_menu = tray, menu
+    inst.newConnection.connect(lambda: (inst.nextPendingConnection(), win.bring_front()))
+
+    if core.CFG.get("first_run"):
+        win.go("Phone")
+    if "--tray" in sys.argv and win.tray:
+        if not core.SERVER["up"]:
+            win.tray.showMessage("PC Monitor: phone access is off", core.SERVER["error"], QSystemTrayIcon.MessageIcon.Warning, 8000)
+    else:
+        win.show()
+        if not core.SERVER["up"]:
+            QTimer.singleShot(600, lambda: QMessageBox.warning(win, "Phone access is off", core.SERVER["error"]))
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
